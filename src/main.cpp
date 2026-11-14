@@ -466,10 +466,11 @@ int kbRow = 0;
 int kbCol = 0;
 
 // ---------------- IR STATE ----------------
-// IR sub views: 0 = IR menu, 1 = IR Capture, 2 = IR Sender, 3 = Custom IR
+// IR sub views: 0 = menu, 1 = Capture, 2 = Sender, 3 = Custom, 4 = Presets
 bool irCaptured = false;
 bool irRawMode = false;          // true = protocol unknown, so only a RAW replay is possible
-bool irSendRaw = true;           // IR Sender method: true = RAW replay (works for every remote), false = DECODED
+bool irSendRaw = true;           // true = replay captured timings, false = regenerate a supported protocol
+uint8_t irCarrierKHz = 38;
 IRData storedIRData;
 uint16_t rawIRCode[RAW_BUFFER_LENGTH];   // mark/space timings in microseconds (first entry = mark)
 uint16_t rawIRLength = 0;
@@ -479,10 +480,19 @@ uint16_t irAddress = 0;
 uint16_t irCommand = 0;
 uint16_t irBits = 0;
 uint32_t irData = 0;
+uint32_t irDurationUs = 0;
+uint16_t irMarkCount = 0;
+uint16_t irSpaceCount = 0;
+uint16_t irLongestMarkUs = 0;
+uint16_t irLongestSpaceUs = 0;
 uint32_t irCaptures = 0;
 String irSendMessage = "Ready";
 uint32_t irSent = 0;
 int irRowMethod = -1;            // row index of "Method" in IR Sender (set while building)
+int irRowCarrier = -1;
+int irRowSend = -1;
+String irPresetMessage = "Ready";
+uint32_t irPresetSent = 0;
 
 // Custom IR builder
 const char *CUSTOM_PROTO_NAMES[] = {"NEC", "Samsung", "Sony", "RC5", "RC6", "LG"};
@@ -493,6 +503,24 @@ uint8_t customCmd = 0x00;
 int customRepeats = 0;
 String customMessage = "Ready";
 uint32_t customSent = 0;
+
+struct IRPreset {
+  const char *name;
+  uint8_t command;
+};
+
+const IRPreset IR_PRESETS[] = {
+  {"Power", 0x45},
+  {"Volume +", 0x46},
+  {"Volume -", 0x47},
+  {"Mute", 0x44},
+  {"Channel +", 0x40},
+  {"Channel -", 0x43},
+  {"Input", 0x07},
+  {"OK/Select", 0x15}
+};
+const uint8_t IR_PRESET_COUNT = sizeof(IR_PRESETS) / sizeof(IR_PRESETS[0]);
+int irPresetRows[sizeof(IR_PRESETS) / sizeof(IR_PRESETS[0])];
 
 enum LedMode : uint8_t {
   LED_OFF, LED_AUTO, LED_SOLID, LED_RAINBOW,
@@ -4498,9 +4526,8 @@ void qrClick() {
 }
 
 // ======================= IR =======================
-// Capture stores BOTH the decoded values (protocol / address / command) and the raw
-// mark/space timings in microseconds. IR Sender replays the raw timings by default, which
-// works for every remote (even unknown protocols and long air-conditioner frames).
+// Capture stores decoded values and raw timings. Prefer protocol-aware sending when
+// available, with raw replay as a fallback for unknown or unsupported formats.
 
 // Only decode while inside IR Capture (subView 1)
 void pollIR() {
@@ -4529,6 +4556,11 @@ void pollIR() {
     // 2) raw timings in microseconds (compensated for the receiver's mark/space distortion)
     uint16_t n = rawlen - 1;
     if (n > RAW_BUFFER_LENGTH) n = RAW_BUFFER_LENGTH;
+    irDurationUs = 0;
+    irMarkCount = 0;
+    irSpaceCount = 0;
+    irLongestMarkUs = 0;
+    irLongestSpaceUs = 0;
     for (uint16_t i = 0; i < n; i++) {
       uint32_t us = (uint32_t)IrReceiver.irparams.rawbuf[i + 1] * MICROS_PER_TICK;
       if ((i & 1) == 0) {                            // mark
@@ -4536,13 +4568,22 @@ void pollIR() {
       } else {                                       // space
         us += MARK_EXCESS_MICROS;
       }
-      rawIRCode[i] = (us > 65535UL) ? 65535 : (uint16_t)us;
+      uint16_t storedUs = (us > 65535UL) ? 65535 : (uint16_t)us;
+      rawIRCode[i] = storedUs;
+      irDurationUs += storedUs;
+      if ((i & 1) == 0) {
+        irMarkCount++;
+        if (storedUs > irLongestMarkUs) irLongestMarkUs = storedUs;
+      } else {
+        irSpaceCount++;
+        if (storedUs > irLongestSpaceUs) irLongestSpaceUs = storedUs;
+      }
     }
     rawIRLength = n;
 
     irCaptured = true;
     irCaptures++;
-    irSendRaw = true;                                // default replay method
+    irSendRaw = irRawMode;                            // regenerate supported protocols; keep unknown frames raw
     ledFlash(191, 90, 242, 300);
     irMessage = known ? "Captured" : "Captured (raw)";
     irSendMessage = "Ready";
@@ -4567,12 +4608,11 @@ void replayIR() {
   // receiver is stopped while in the Sender view, so just transmit
   irTxPrepare();
   bool decoded = (!irSendRaw && !irRawMode);
-  if (decoded) {
-    IrSender.write(&storedIRData);
+  if (decoded && IrSender.write(&storedIRData)) {
     irSendMessage = "Sent decoded";
   } else {
-    IrSender.sendRaw(rawIRCode, rawIRLength, 38);
-    irSendMessage = (!irSendRaw && irRawMode) ? "Sent raw (unknown)" : "Sent raw";
+    IrSender.sendRaw(rawIRCode, rawIRLength, irCarrierKHz);
+    irSendMessage = decoded ? "Sent raw (fallback)" : (irRawMode ? "Sent raw (unknown)" : "Sent raw");
   }
   irSent++;
   ledFlash(255, 255, 255, 200);
@@ -4594,6 +4634,16 @@ void sendCustomIR() {
   }
   customSent++;
   customMessage = "Code sent";
+  ledFlash(255, 255, 255, 200);
+  lastDraw = 0;
+}
+
+void sendIRPreset(uint8_t index) {
+  if (index >= IR_PRESET_COUNT) return;
+  irTxPrepare();
+  IrSender.sendNEC(0x00, IR_PRESETS[index].command, 0);
+  irPresetSent++;
+  irPresetMessage = "Sent " + String(IR_PRESETS[index].name);
   ledFlash(255, 255, 255, 200);
   lastDraw = 0;
 }
@@ -4627,25 +4677,56 @@ void addIRDecodedDetails() {
   }
 }
 
+void addIRRawTimingDetails() {
+  addWrapped("Raw timings (us)", C_MUTED);
+  uint16_t shown = rawIRLength < 12 ? rawIRLength : 12;
+  for (uint16_t i = 0; i < shown; i += 2) {
+    String mark = "M" + String(i / 2 + 1) + " " + String(rawIRCode[i]);
+    String space = (i + 1 < shown)
+      ? "S" + String(i / 2 + 1) + " " + String(rawIRCode[i + 1])
+      : "";
+    addLine(mark, space, C_MUTED, C_CYAN);
+  }
+  if (rawIRLength > shown) {
+    addWrapped("... " + String(rawIRLength - shown) + " more timings", C_MUTED);
+  }
+}
+
 void buildIRCapture() {
   addLine("Status", irCaptured ? "CAPTURED" : "LISTENING", C_MUTED, irCaptured ? C_GREEN : C_YELLOW);
   addKV("Protocol", irProtocol, C_WHITE);
   if (irCaptured) addIRDecodedDetails();
   addLine("Pulses", String(rawIRLength), C_MUTED, C_WHITE);
+  if (irCaptured) {
+    String duration = String(irDurationUs / 1000) + "." + String((irDurationUs % 1000) / 100) + " ms";
+    addLine("Frame", duration, C_MUTED, C_WHITE);
+    addLine("Marks", String(irMarkCount), C_MUTED, C_WHITE);
+    addLine("Spaces", String(irSpaceCount), C_MUTED, C_WHITE);
+    addLine("Max mark", String(irLongestMarkUs) + " us", C_MUTED, C_WHITE);
+    addLine("Max space", String(irLongestSpaceUs) + " us", C_MUTED, C_WHITE);
+    addIRRawTimingDetails();
+  }
   addLine("Captures", String(irCaptures), C_MUTED, C_WHITE);
   addWrapped(irMessage, C_CYAN);
 }
 
 void buildIRSender() {
   irRowMethod = -1;
+  irRowCarrier = -1;
+  irRowSend = -1;
   addLine("Saved", irCaptured ? "YES" : "EMPTY", C_MUTED, irCaptured ? C_GREEN : C_RED);
   if (irCaptured) {
     addKV("Protocol", irProtocol, C_WHITE);
     addIRDecodedDetails();
     addLine("Pulses", String(rawIRLength), C_MUTED, C_WHITE);
+    String duration = String(irDurationUs / 1000) + "." + String((irDurationUs % 1000) / 100) + " ms";
+    addLine("Frame", duration, C_MUTED, C_WHITE);
+    irRowCarrier = lineCount;
+    addLine("RAW kHz", String(irCarrierKHz), C_WHITE, C_CYAN);
     irRowMethod = lineCount;
     bool decoded = (!irSendRaw && !irRawMode);
     addLine("Method", decoded ? "DECODED" : "RAW", C_WHITE, C_CYAN);
+    irRowSend = lineCount;
     addLine("> SEND", "", C_GREEN, C_GREEN);
   } else {
     addWrapped("Use IR Capture", C_MUTED);
@@ -4666,16 +4747,29 @@ void buildIRCustom() {
   addWrapped(customMessage, C_CYAN);
 }
 
+void buildIRPresets() {
+  addLine("NEC demo", "Addr 0x00", C_MUTED, C_CYAN);
+  addWrapped("May not match target", C_YELLOW);
+  for (uint8_t i = 0; i < IR_PRESET_COUNT; i++) {
+    irPresetRows[i] = lineCount;
+    addLine(IR_PRESETS[i].name, hex2(IR_PRESETS[i].command), C_WHITE, C_CYAN);
+  }
+  addLine("Sent", String(irPresetSent), C_MUTED, C_WHITE);
+  addWrapped(irPresetMessage, C_CYAN);
+}
+
 void buildIR() {
   startLines();
   switch (subView) {
     case 1: buildIRCapture(); break;
     case 2: buildIRSender(); break;
     case 3: buildIRCustom(); break;
+    case 4: buildIRPresets(); break;
     default:
       addLine("IR Capture", "", C_WHITE, C_WHITE);
       addLine("IR Sender", irCaptured ? "READY" : "EMPTY", C_WHITE, irCaptured ? C_GREEN : C_MUTED);
       addLine("Custom IR", "", C_WHITE, C_WHITE);
+      addLine("IR Presets", "DEMO", C_WHITE, C_YELLOW);
       break;
   }
   finishLines();
@@ -5298,10 +5392,10 @@ void gpsClick() {
 }
 
 // IR page click handling
-// subView 0 = menu, 1 = IR Capture, 2 = IR Sender, 3 = Custom IR
+// subView 0 = menu, 1 = Capture, 2 = Sender, 3 = Custom, 4 = Presets
 void irClick() {
   if (subView == 0) {
-    if (pageSel < 3) {
+    if (pageSel < 4) {
       subParentSel = pageSel;
       subView = pageSel + 1;
       pageSel = 0;
@@ -5324,6 +5418,11 @@ void irClick() {
     irCommand = 0;
     irBits = 0;
     irData = 0;
+    irDurationUs = 0;
+    irMarkCount = 0;
+    irSpaceCount = 0;
+    irLongestMarkUs = 0;
+    irLongestSpaceUs = 0;
     rawIRLength = 0;
     irMessage = "Listening...";
     IrReceiver.resume();
@@ -5337,7 +5436,15 @@ void irClick() {
         irSendRaw = !irSendRaw;
         irSendMessage = "Ready";
       }
-    } else {
+    } else if (irCaptured && irRowCarrier >= 0 && pageSel == irRowCarrier) {
+      switch (irCarrierKHz) {
+        case 36: irCarrierKHz = 38; break;
+        case 38: irCarrierKHz = 40; break;
+        case 40: irCarrierKHz = 56; break;
+        default: irCarrierKHz = 36; break;
+      }
+      irSendMessage = "RAW carrier updated";
+    } else if (irCaptured && irRowSend >= 0 && pageSel == irRowSend) {
       replayIR();
     }
   } else if (subView == 3) {
@@ -5352,6 +5459,13 @@ void irClick() {
       default: break;
     }
     if (pageSel <= 5) saveSettings();
+  } else if (subView == 4) {
+    for (uint8_t i = 0; i < IR_PRESET_COUNT; i++) {
+      if (pageSel == irPresetRows[i]) {
+        sendIRPreset(i);
+        break;
+      }
+    }
   }
   buildIR();
 }

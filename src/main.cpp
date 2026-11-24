@@ -8,7 +8,7 @@
 #include <TinyGPSPlus.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7789.h>
-#define RAW_BUFFER_LENGTH 750      // must be defined BEFORE IRremote.hpp: long remotes (AC units) no longer overflow
+#define RAW_BUFFER_LENGTH 750
 #include <IRremote.hpp>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
@@ -18,6 +18,18 @@
 #include <qrcode.h>
 #include "soc/soc.h"
 #include "soc/rtc_cntl_reg.h"
+
+// ===== DEAUTH =====
+#include "deauth.h"
+// ==================
+
+// ===== NEW WIFI MODES =====
+#include "evil_portal.h"
+#include "sniffer.h"
+#include "channel_analyzer.h"
+#include "jam_detect.h"
+#include "beacon_spam.h"
+// ==========================
 
 #if __has_include("esp_adc/adc_oneshot.h")
   #include "esp_adc/adc_oneshot.h"
@@ -40,35 +52,30 @@ SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 #define TRACKER_ID         "watchout01"
 #define TRACKER_INTERVAL_S 15
 
-// Tracker options
-#define TRACKER_LORA_BEACON 0      // 1 = also broadcast position over LoRa (433 MHz) so another LoRa node can follow you
+#define TRACKER_LORA_BEACON 0
 #define TRACKER_BEACON_S    30
 
-// Custom QR options
-#define QR_AP_SSID   "WatchOut-QR"   // hotspot used when no Wi-Fi is available
-#define QR_AP_PASS   "watchout123"   // min 8 characters
+#define QR_AP_SSID   "WatchOut-QR"
+#define QR_AP_PASS   "watchout123"
 #define QR_MAX_TEXT  367
 
-// Information QR options
 #define QR_OWNER_NAME   "Owner"
 #define QR_OWNER_PHONE  ""
-#define QR_MUSIC_LINK   "https://youtu.be/Iv7ls3mzPOU?si=00hSNs1WDqglteju"   // <-- put your favourite music / playlist link here
+#define QR_MUSIC_LINK   "https://youtu.be/Iv7ls3mzPOU?si=00hSNs1WDqglteju"
 #define QR_SECRET_TEXT  "Hello Cuties😘"
 
-// Animation / display tuning
-#define LCD_SPI_HZ   40000000        // try 80000000 for even faster frames if your wiring is short and clean
-#define FRAME_MS     16              // ~60 fps target (real rate is limited by the SPI transfer time)
-#define SCROLL_K     420.0f          // spring stiffness for list scrolling (higher = snappier)
-#define INTRO_SECS   0.30f           // slide/fade-in time when a page or sub menu opens
-#define BL_FADE_RATE 0.14f           // backlight fade speed (0..1 per step)
+#define LCD_SPI_HZ   40000000
+#define FRAME_MS     16
+#define SCROLL_K     420.0f
+#define INTRO_SECS   0.30f
+#define BL_FADE_RATE 0.14f
 
-// NRF24 spectrum analyzer tuning
-#define NRF_SAMPLES      4           // RPD samples per channel per sweep (more = smoother but slower)
-#define NRF_DWELL_US     140         // listen time per sample (the radio needs ~130 us to settle)
-#define NRF_SLICE_US     6000        // max time spent scanning per loop pass (keeps the UI responsive)
-#define NRF_ATTACK_MS    60.0f       // time constant when a bar rises
-#define NRF_RELEASE_MS   380.0f      // time constant when a bar falls
-#define NRF_PEAK_FALL    22.0f       // peak marker fall speed, percent per second
+#define NRF_SAMPLES      4
+#define NRF_DWELL_US     140
+#define NRF_SLICE_US     6000
+#define NRF_ATTACK_MS    60.0f
+#define NRF_RELEASE_MS   380.0f
+#define NRF_PEAK_FALL    22.0f
 
 #define FW_VERSION "v2.5"
 
@@ -104,28 +111,26 @@ SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 Adafruit_ST7789 lcd(&SPI, LCD_CS, LCD_DC, LCD_RST);
 HardwareSerial GPSSerial(1);
 TinyGPSPlus gps;
-// (Bluetooth is handled by the NimBLE block below)
 RF24 nrf24(NRF24_CE, NRF24_CSN);
 bool nrf24Ready = false;
-bool nrf24Scanned = false;           // true once the first full sweep has finished
+bool nrf24Scanned = false;
 
-// ---- NRF24 spectrum analyzer state ----
-#define NRF_CH        84             // channels 0..83 = 2400..2483 MHz, 1 MHz apart
-#define NRF_WF_ROWS   93             // waterfall history (2 px per row)
-uint8_t nrf24Activity[NRF_CH] = {};  // latest sweep, 0..100 %
-float   nrfAvg[NRF_CH]   = {};       // smoothed activity (fast attack, slow release)
-float   nrfPeak[NRF_CH]  = {};       // peak-hold markers
-float   nrfShown[NRF_CH] = {};       // what is drawn (glides towards nrfAvg)
-uint8_t nrfHits[NRF_CH]  = {};       // hits collected by the sweep in progress
-uint8_t nrfWf[NRF_WF_ROWS][NRF_CH];  // waterfall history, newest row at nrfWfHead
+#define NRF_CH        84
+#define NRF_WF_ROWS   93
+uint8_t nrf24Activity[NRF_CH] = {};
+float   nrfAvg[NRF_CH]   = {};
+float   nrfPeak[NRF_CH]  = {};
+float   nrfShown[NRF_CH] = {};
+uint8_t nrfHits[NRF_CH]  = {};
+uint8_t nrfWf[NRF_WF_ROWS][NRF_CH];
 int     nrfWfHead = 0;
-uint8_t nrfScanCh = 0;               // channel the running sweep is on
-uint8_t nrfPass   = 0;               // which of the NRF_SAMPLES passes is running
-int     nrfCursor = -1;              // -1 = off, 0..83 = marker channel
-bool    nrfHold = false;             // long press = freeze the display
-uint8_t nrfView = 0;                 // 0 bars + peak hold, 1 waterfall, 2 Wi-Fi channel load, 3 identified devices
+uint8_t nrfScanCh = 0;
+uint8_t nrfPass   = 0;
+int     nrfCursor = -1;
+bool    nrfHold = false;
+uint8_t nrfView = 0;
 uint32_t nrfSweeps = 0;
-float   nrfSweepRate = 0.0f;         // sweeps per second
+float   nrfSweepRate = 0.0f;
 unsigned long nrfLastRow = 0;
 bool    nrfJamActive = false;
 int     jamChannel = 76;
@@ -137,7 +142,6 @@ const uint64_t NRF_JAM_PIPE_ADDR = 0xE7E7E7E7E7ULL;
 GFXcanvas16 *canvas = nullptr;
 bool canvasReady = false;
 
-// One burst transfer of the whole frame buffer (much faster than per-pixel drawing)
 void flushCanvas() {
   if (!canvasReady) return;
   lcd.startWrite();
@@ -161,15 +165,12 @@ uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
 bool lightMode = false;
 bool trackerOn = false;
 
-uint16_t bgColor() {
-  return lightMode ? 0xFFFF : 0x0000;
-}
+uint16_t bgColor() { return lightMode ? 0xFFFF : 0x0000; }
 
 uint16_t dimc(uint16_t c, uint8_t br) {
   int r = (c >> 11) & 0x1F;
   int g = (c >> 5) & 0x3F;
   int b = c & 0x1F;
-
   if (lightMode) {
     r = 31 - ((31 - r) * br) / 255;
     g = 63 - ((63 - g) * br) / 255;
@@ -185,38 +186,19 @@ uint16_t dimc(uint16_t c, uint8_t br) {
 uint16_t themeColor(uint16_t c) {
   if (!lightMode) return c;
   if (c == 0xFFFF) return 0x0000;
-
   int r = (c >> 11) & 0x1F;
   int g = ((c >> 5) & 0x3F) >> 1;
   int b = c & 0x1F;
-
   int luma = (r * 3 + g * 6 + b) / 10;
   const int cap = 15;
-
-  if (luma > cap) {
-    r = r * cap / luma;
-    g = g * cap / luma;
-    b = b * cap / luma;
-  }
+  if (luma > cap) { r = r * cap / luma; g = g * cap / luma; b = b * cap / luma; }
   return (r << 11) | (g << 6) | b;
 }
 
 // ---------------- PAGES ----------------
 enum Page : uint8_t {
-  MENU,
-  WIFI_PAGE,
-  BLE_PAGE,
-  GPS_PAGE,
-  LORA_PAGE,
-  NRF24_PAGE,
-  IR_PAGE,
-  CLOCK_PAGE,
-  DATE_PAGE,
-  WEATHER_PAGE,
-  QR_PAGE,
-  VAULT_PAGE,
-  CONFIG_PAGE,
-  FACE_PAGE
+  MENU, WIFI_PAGE, BLE_PAGE, GPS_PAGE, LORA_PAGE, NRF24_PAGE, IR_PAGE,
+  CLOCK_PAGE, DATE_PAGE, WEATHER_PAGE, QR_PAGE, VAULT_PAGE, CONFIG_PAGE, FACE_PAGE
 };
 
 Page page = MENU;
@@ -269,20 +251,13 @@ const int PAGE_ROW_H    = 36;
 const int TEXT_LEFT_X   = 12;
 const int TEXT_RIGHT_X  = 228;
 
-struct Line {
-  String l;
-  String r;
-  uint16_t lc;
-  uint16_t rc;
-  bool big;
-};
-
+struct Line { String l; String r; uint16_t lc; uint16_t rc; bool big; };
 Line lines[MAX_LINES];
 int lineCount = 0;
 int pageSel = 0;
 float scrollPos = 0.0f;
-float scrollVel = 0.0f;          // spring velocity for smooth scrolling
-float introP = 1.0f;             // 0..1 page/sub menu intro progress (1 = finished)
+float scrollVel = 0.0f;
+float introP = 1.0f;
 bool uiDirty = true;
 unsigned long lastFrame = 0;
 unsigned long lastAnimMs = 0;
@@ -310,7 +285,6 @@ const char *ORI_NAMES[] = {"Normal", "Flip"};
 bool dimmed = false;
 unsigned long lastActivity = 0;
 
-// Smooth backlight (fades instead of jumping)
 float blCur = 220.0f;
 uint8_t blTarget = 220;
 
@@ -334,13 +308,10 @@ void backlightUpdate() {
 int subView = 0;
 int subParentSel = 0;
 
-// ---------------- Wi-Fi page state ----------------
-// Wi-Fi sub views: 0 menu, 1 scan, 2 connect AP, 3 radar
 #define MAX_WIFI_ENTRIES 20
-
-int apStage = 0;            // connect AP: 0 network list, 1 password keyboard, 2 status page
-int apState = 0;            // 0 idle, 1 connecting, 2 connected, 3 failed, 5 waiting for scan to finish
-bool apHold = false;        // true = we own the Wi-Fi link, other pages must not drop it
+int apStage = 0;
+int apState = 0;
+bool apHold = false;
 String apPass = "";
 bool apShowPass = false;
 String apTargetSsid = "";
@@ -352,19 +323,24 @@ int apListSel = 0;
 int apIdx[MAX_WIFI_ENTRIES];
 int apIdxCount = 0;
 int apActRow[3] = {-1, -1, -1};
-String savedSsid = "";      // last network connected through "Connect AP" (stored in flash)
+String savedSsid = "";
 String savedPass = "";
 bool radarOn = false;
 
-// ---------------- QR page state ----------------
-// QR sub views: 0 menu, 1 information QR list, 2 custom QR (web page)
-bool qrShowing = false;             // true = a QR code is drawn full screen
-String qrCustomText = "";           // text received from the phone (stored in flash)
+bool qrShowing = false;
+String qrCustomText = "";
 
 inline bool kbWifi() { return page == WIFI_PAGE && subView == 2 && apStage == 1; }
-// Joystick keyboard is active on LORA_PAGE sub view 4 (chat) and on the Wi-Fi password screen
 inline bool kbActive() { return (page == LORA_PAGE && subView == 4) || kbWifi() || vaultKbActive(); }
 inline bool radarActive() { return page == WIFI_PAGE && subView == 3 && radarOn; }
+// ===== DEAUTH =====
+inline bool deauthActive() { return page == WIFI_PAGE && subView == 4; }
+inline bool evilPortalActive()     { return page == WIFI_PAGE && subView == 5; }
+inline bool snifferActive()        { return page == WIFI_PAGE && subView == 6; }
+inline bool channelAnalyzerActive(){ return page == WIFI_PAGE && subView == 7; }
+inline bool jamDetectActive()      { return page == WIFI_PAGE && subView == 8; }
+inline bool beaconSpamActive()     { return page == WIFI_PAGE && subView == 9; }
+// ==================
 inline bool qrActive() { return page == QR_PAGE && qrShowing; }
 void renderKeyboard();
 void kbMove(int dx, int dy);
@@ -377,12 +353,8 @@ const uint32_t NAV_MS = 120;
 const uint32_t PAGE_REFRESH_MS = 1000;
 
 struct WifiEntry {
-  String ssid;
-  String bssid;
-  int rssi;
-  int channel;
-  wifi_auth_mode_t security;
-  unsigned long lastSeen;
+  String ssid; String bssid; int rssi; int channel;
+  wifi_auth_mode_t security; unsigned long lastSeen;
 };
 WifiEntry wifiList[MAX_WIFI_ENTRIES];
 int wifiCount = 0;
@@ -401,8 +373,6 @@ void wifiBeginTo(const String &ssid, const String &pass) {
   WiFi.begin(ssid.c_str(), pass.length() ? pass.c_str() : nullptr);
 }
 
-// Uses the network saved by "Connect AP". Returns false if no network has been saved yet
-// (there is no built-in Wi-Fi name/password any more).
 bool wifiBegin() {
   if (savedSsid.length() == 0) return false;
   wifiBeginTo(savedSsid, savedPass);
@@ -410,12 +380,7 @@ bool wifiBegin() {
 }
 
 #define MAX_BLE_ENTRIES 20
-struct BLEEntry {
-  String name;
-  String mac;
-  int rssi;
-  unsigned long lastSeen;
-};
+struct BLEEntry { String name; String mac; int rssi; unsigned long lastSeen; };
 BLEEntry bleList[MAX_BLE_ENTRIES];
 int bleCount = 0;
 int bleSelectedIndex = 0;
@@ -431,8 +396,6 @@ String loraMessage = "Waiting for packet";
 uint32_t loraTx = 0;
 float loraSNR = 0;
 
-// ---- LoRa Chat (joystick keyboard) ----
-// LoRa sub views: 0 menu, 1 status, 2 chat menu, 3 saved chat, 4 custom chat (keyboard), 5 received
 #define LORA_MAX_TEXT 200
 #define SAVED_MAX 10
 #define RX_MAX 10
@@ -443,11 +406,7 @@ int savedCount = 0;
 int savedSentIdx = -1;
 unsigned long savedSentAt = 0;
 
-struct RxMsg {
-  String text;
-  int rssi;
-  unsigned long at;
-};
+struct RxMsg { String text; int rssi; unsigned long at; };
 RxMsg rxLog[RX_MAX];
 int rxCount = 0;
 int loraUnread = 0;
@@ -461,18 +420,16 @@ String vaultInput = "";
 String vaultPrompt = "";
 int vaultMaxLen = 63;
 bool vaultMask = false;
-int kbMode = 0;      // 0 abc, 1 ABC (one shot), 2 123/symbols
+int kbMode = 0;
 int kbRow = 0;
 int kbCol = 0;
 
-// ---------------- IR STATE ----------------
-// IR sub views: 0 = menu, 1 = Capture, 2 = Sender, 3 = Custom, 4 = Presets
 bool irCaptured = false;
-bool irRawMode = false;          // true = protocol unknown, so only a RAW replay is possible
-bool irSendRaw = true;           // true = replay captured timings, false = regenerate a supported protocol
+bool irRawMode = false;
+bool irSendRaw = true;
 uint8_t irCarrierKHz = 38;
 IRData storedIRData;
-uint16_t rawIRCode[RAW_BUFFER_LENGTH];   // mark/space timings in microseconds (first entry = mark)
+uint16_t rawIRCode[RAW_BUFFER_LENGTH];
 uint16_t rawIRLength = 0;
 String irProtocol = "None";
 String irMessage = "Listening...";
@@ -488,13 +445,12 @@ uint16_t irLongestSpaceUs = 0;
 uint32_t irCaptures = 0;
 String irSendMessage = "Ready";
 uint32_t irSent = 0;
-int irRowMethod = -1;            // row index of "Method" in IR Sender (set while building)
+int irRowMethod = -1;
 int irRowCarrier = -1;
 int irRowSend = -1;
 String irPresetMessage = "Ready";
 uint32_t irPresetSent = 0;
 
-// Custom IR builder
 const char *CUSTOM_PROTO_NAMES[] = {"NEC", "Samsung", "Sony", "RC5", "RC6", "LG"};
 const int CUSTOM_PROTO_COUNT = 6;
 int customProto = 0;
@@ -504,20 +460,10 @@ int customRepeats = 0;
 String customMessage = "Ready";
 uint32_t customSent = 0;
 
-struct IRPreset {
-  const char *name;
-  uint8_t command;
-};
-
+struct IRPreset { const char *name; uint8_t command; };
 const IRPreset IR_PRESETS[] = {
-  {"Power", 0x45},
-  {"Volume +", 0x46},
-  {"Volume -", 0x47},
-  {"Mute", 0x44},
-  {"Channel +", 0x40},
-  {"Channel -", 0x43},
-  {"Input", 0x07},
-  {"OK/Select", 0x15}
+  {"Power", 0x45}, {"Volume +", 0x46}, {"Volume -", 0x47}, {"Mute", 0x44},
+  {"Channel +", 0x40}, {"Channel -", 0x43}, {"Input", 0x07}, {"OK/Select", 0x15}
 };
 const uint8_t IR_PRESET_COUNT = sizeof(IR_PRESETS) / sizeof(IR_PRESETS[0]);
 int irPresetRows[sizeof(IR_PRESETS) / sizeof(IR_PRESETS[0])];
@@ -528,24 +474,14 @@ enum LedMode : uint8_t {
 };
 const int LED_MODE_COUNT = 8;
 const char *LED_MODE_NAMES[] = {
-  "Off", "Auto", "Solid", "Rainbow",
-  "Blink", "Breathe", "M-Blink", "M-Breathe"
+  "Off", "Auto", "Solid", "Rainbow", "Blink", "Breathe", "M-Blink", "M-Breathe"
 };
 
-struct LedColor {
-  const char *name;
-  uint8_t r, g, b;
-};
+struct LedColor { const char *name; uint8_t r, g, b; };
 const LedColor LED_COLORS[] = {
-  {"Red",     255,   0,   0},
-  {"Green",     0, 255,   0},
-  {"Blue",      0,   0, 255},
-  {"Yellow",  255, 200,   0},
-  {"Cyan",      0, 255, 255},
-  {"Magenta", 255,   0, 255},
-  {"White",   255, 255, 255},
-  {"Orange",  255,  90,   0},
-  {"Purple",  140,   0, 255}
+  {"Red", 255, 0, 0}, {"Green", 0, 255, 0}, {"Blue", 0, 0, 255},
+  {"Yellow", 255, 200, 0}, {"Cyan", 0, 255, 255}, {"Magenta", 255, 0, 255},
+  {"White", 255, 255, 255}, {"Orange", 255, 90, 0}, {"Purple", 140, 0, 255}
 };
 const int LED_COLOR_COUNT = 9;
 const uint16_t LED_PERIODS[] = {3000, 2000, 1200, 700, 350};
@@ -565,9 +501,7 @@ void ledWrite(uint8_t r, uint8_t g, uint8_t b) {
 }
 
 void ledFlash(uint8_t r, uint8_t g, uint8_t b, uint16_t ms) {
-  flashR = r;
-  flashG = g;
-  flashB = b;
+  flashR = r; flashG = g; flashB = b;
   ledFlashUntil = millis() + ms;
 }
 
@@ -592,22 +526,15 @@ void addBigLine(const String &s, uint16_t c) {
 }
 
 void addWrapped(const String &s, uint16_t c) {
-  if (s.length() == 0) {
-    addLine("-", "", c, c);
-    return;
-  }
-  for (unsigned int i = 0; i < s.length(); i += LINE_CHARS) {
+  if (s.length() == 0) { addLine("-", "", c, c); return; }
+  for (unsigned int i = 0; i < s.length(); i += LINE_CHARS)
     addLine(s.substring(i, i + LINE_CHARS), "", c, c);
-  }
 }
 
 void addKV(const String &label, const String &value, uint16_t vc) {
-  if ((int)(label.length() + 1 + value.length()) <= LINE_CHARS) {
+  if ((int)(label.length() + 1 + value.length()) <= LINE_CHARS)
     addLine(label, value, C_MUTED, vc);
-  } else {
-    addLine(label, "", C_MUTED, vc);
-    addWrapped(value, vc);
-  }
+  else { addLine(label, "", C_MUTED, vc); addWrapped(value, vc); }
 }
 
 void startLines() { lineCount = 0; }
@@ -652,9 +579,9 @@ uint16_t appColor(int i) {
     case 6: return rgb565(50, 173, 230);
     case 7: return rgb565(255, 55, 95);
     case 8: return rgb565(255, 159, 10);
-    case 9: return rgb565(90, 200, 250);     // QR Code
-    case 10: return rgb565(175, 82, 222);    // Passward
-    default: return rgb565(142, 142, 147);   // Settings
+    case 9: return rgb565(90, 200, 250);
+    case 10: return rgb565(175, 82, 222);
+    default: return rgb565(142, 142, 147);
   }
 }
 
@@ -678,157 +605,47 @@ void thickLine(Adafruit_GFX *g, int x0, int y0, int x1, int y1, uint16_t col) {
 void drawGlyph(Adafruit_GFX *g, int i, int cx, int cy, float k, uint8_t br, uint16_t accent) {
   const uint16_t w = dimc(C_WHITE, br);
   auto S = [&](float v) { return (int)lroundf(v * k); };
-
   switch (i) {
-    case 0: {
-      int oy = cy + S(7);
-      for (int a = 0; a < 3; a++) drawArc(g, cx, oy, (6 + 5 * a) * k, 50, 130, w);
-      g->fillCircle(cx, oy, max(1, S(2)), w);
-      break;
-    }
-    case 1: {
-      int px[6] = {-5, 5, 0, 0, 5, -5};
-      int py[6] = {-5, 5, 10, -10, -5, 5};
-      for (int s = 0; s < 5; s++) thickLine(g, cx + S(px[s]), cy + S(py[s]), cx + S(px[s + 1]), cy + S(py[s + 1]), w);
-      break;
-    }
-    case 2: {
-      int oy = cy - S(3);
-      g->fillCircle(cx, oy, S(9), w);
-      g->fillTriangle(cx - S(8), oy + S(3), cx + S(8), oy + S(3), cx, oy + S(17), w);
-      g->fillCircle(cx, oy, S(3.5f), accent);
-      break;
-    }
-    case 3: {
-      g->fillCircle(cx, cy, max(1, S(3)), w);
-      for (int a = 0; a < 2; a++) {
-        float r = (8 + 5 * a) * k;
-        drawArc(g, cx, cy, r, -40, 40, w);
-        drawArc(g, cx, cy, r, 140, 220, w);
-      }
-      break;
-    }
-    case 4: {
-      g->fillRoundRect(cx - S(10), cy - S(7), S(20), S(14), 3, w);
-      g->drawLine(cx - S(5), cy - S(10), cx - S(5), cy - S(7), w);
-      g->drawLine(cx + S(5), cy - S(10), cx + S(5), cy - S(7), w);
-      g->fillCircle(cx - S(5), cy, max(1, S(2)), accent);
-      g->fillCircle(cx + S(5), cy, max(1, S(2)), accent);
-      break;
-    }
-    case 5: {
-      g->fillRoundRect(cx - S(5), cy + S(1), S(10), S(12), 2, w);
-      g->fillCircle(cx, cy + S(5), max(1, S(1.5f)), accent);
-      g->fillCircle(cx, cy + S(9), max(1, S(1.5f)), accent);
-      g->fillCircle(cx, cy - S(2), max(1, S(1.5f)), w);
-      for (int a = 0; a < 2; a++) drawArc(g, cx, cy - S(1), (6 + 5 * a) * k, 55, 125, w);
-      break;
-    }
-    case 6: {
-      g->fillCircle(cx, cy, S(11), w);
-      g->fillCircle(cx, cy, max(1, S(8)), accent);
-      thickLine(g, cx, cy, cx, cy - S(6), w);
-      thickLine(g, cx, cy, cx + S(4), cy + S(2), w);
-      break;
-    }
-    case 7: {
-      g->fillRoundRect(cx - S(10), cy - S(9), S(20), S(21), 3, w);
-      g->fillRect(cx - S(10), cy - S(9), S(20), S(6), dimc(accent, 150));
-      g->fillRect(cx - S(5), cy - S(12), max(1, S(2)), S(5), w);
-      g->fillRect(cx + S(3), cy - S(12), max(1, S(2)), S(5), w);
-      for (int r = 0; r < 2; r++) {
-        for (int c = 0; c < 3; c++) g->fillRect(cx - S(7) + c * S(5), cy + r * S(5), max(1, S(3)), max(1, S(3)), accent);
-      }
-      break;
-    }
-    case 8: {
-      int sx = cx - S(4);
-      int sy = cy - S(4);
-      for (int t = 0; t < 8; t++) {
-        float rad = t * 45 * 0.0174533f;
-        thickLine(g, sx + (int)lroundf(cosf(rad) * S(7)), sy + (int)lroundf(sinf(rad) * S(7)),
-                     sx + (int)lroundf(cosf(rad) * S(10)), sy + (int)lroundf(sinf(rad) * S(10)), w);
-      }
-      g->fillCircle(sx, sy, S(5), w);
-      auto cloud = [&](uint16_t col, int pad) {
-        g->fillCircle(cx - S(1), cy + S(7), S(5) + pad, col);
-        g->fillCircle(cx + S(5), cy + S(5), S(6) + pad, col);
-        g->fillCircle(cx + S(10), cy + S(8), S(4) + pad, col);
-        g->fillRect(cx - S(1) - pad, cy + S(8) - pad, S(11) + 2 * pad, S(4) + 2 * pad, col);
-      };
-      cloud(accent, 2);
-      cloud(w, 0);
-      break;
-    }
-    case 9: {                                  // QR code: 3 finder squares + dots
-      int s = S(7);
-      int in = max(1, s - 2 * max(1, S(2)));
-      int off = max(1, S(2));
-      int fx[3] = {cx - S(11), cx + S(4), cx - S(11)};
-      int fy[3] = {cy - S(11), cy - S(11), cy + S(4)};
-      for (int f = 0; f < 3; f++) {
-        g->fillRect(fx[f], fy[f], s, s, w);
-        g->fillRect(fx[f] + off, fy[f] + off, in, in, accent);
-      }
-      g->fillRect(cx + S(4), cy + S(4), max(1, S(3)), max(1, S(3)), w);
-      g->fillRect(cx + S(8), cy + S(8), max(1, S(3)), max(1, S(3)), w);
-      g->fillRect(cx + S(8), cy + S(4), max(1, S(3)), max(1, S(3)), w);
-      break;
-    }
-    case 10: {                                 // Password: closed padlock
-      g->drawRoundRect(cx - S(8), cy - S(10), S(16), S(15), S(5), w);
-      g->fillRoundRect(cx - S(11), cy - S(2), S(22), S(17), S(3), w);
-      g->fillCircle(cx, cy + S(4), max(1, S(2)), accent);
-      g->fillRect(cx - max(1, S(1)), cy + S(5), max(1, S(2)), S(4), accent);
-      break;
-    }
-    default: {
-      for (int t = 0; t < 8; t++) {
-        float rad = t * 45 * 0.0174533f;
-        int x = cx + (int)lroundf(cosf(rad) * S(10));
-        int y = cy + (int)lroundf(sinf(rad) * S(10));
-        g->fillCircle(x, y, max(1, S(2.5f)), w);
-      }
-      g->fillCircle(cx, cy, S(8), w);
-      g->fillCircle(cx, cy, S(3.5f), accent);
-      break;
-    }
+    case 0: { int oy = cy + S(7); for (int a = 0; a < 3; a++) drawArc(g, cx, oy, (6 + 5 * a) * k, 50, 130, w); g->fillCircle(cx, oy, max(1, S(2)), w); break; }
+    case 1: { int px[6] = {-5, 5, 0, 0, 5, -5}; int py[6] = {-5, 5, 10, -10, -5, 5}; for (int s = 0; s < 5; s++) thickLine(g, cx + S(px[s]), cy + S(py[s]), cx + S(px[s+1]), cy + S(py[s+1]), w); break; }
+    case 2: { int oy = cy - S(3); g->fillCircle(cx, oy, S(9), w); g->fillTriangle(cx-S(8), oy+S(3), cx+S(8), oy+S(3), cx, oy+S(17), w); g->fillCircle(cx, oy, S(3.5f), accent); break; }
+    case 3: { g->fillCircle(cx, cy, max(1, S(3)), w); for (int a = 0; a < 2; a++) { float r = (8+5*a)*k; drawArc(g, cx, cy, r, -40, 40, w); drawArc(g, cx, cy, r, 140, 220, w); } break; }
+    case 4: { g->fillRoundRect(cx-S(10), cy-S(7), S(20), S(14), 3, w); g->drawLine(cx-S(5), cy-S(10), cx-S(5), cy-S(7), w); g->drawLine(cx+S(5), cy-S(10), cx+S(5), cy-S(7), w); g->fillCircle(cx-S(5), cy, max(1, S(2)), accent); g->fillCircle(cx+S(5), cy, max(1, S(2)), accent); break; }
+    case 5: { g->fillRoundRect(cx-S(5), cy+S(1), S(10), S(12), 2, w); g->fillCircle(cx, cy+S(5), max(1, S(1.5f)), accent); g->fillCircle(cx, cy+S(9), max(1, S(1.5f)), accent); g->fillCircle(cx, cy-S(2), max(1, S(1.5f)), w); for (int a = 0; a < 2; a++) drawArc(g, cx, cy-S(1), (6+5*a)*k, 55, 125, w); break; }
+    case 6: { g->fillCircle(cx, cy, S(11), w); g->fillCircle(cx, cy, max(1, S(8)), accent); thickLine(g, cx, cy, cx, cy-S(6), w); thickLine(g, cx, cy, cx+S(4), cy+S(2), w); break; }
+    case 7: { g->fillRoundRect(cx-S(10), cy-S(9), S(20), S(21), 3, w); g->fillRect(cx-S(10), cy-S(9), S(20), S(6), dimc(accent, 150)); g->fillRect(cx-S(5), cy-S(12), max(1, S(2)), S(5), w); g->fillRect(cx+S(3), cy-S(12), max(1, S(2)), S(5), w); for (int r = 0; r < 2; r++) for (int c = 0; c < 3; c++) g->fillRect(cx-S(7)+c*S(5), cy+r*S(5), max(1, S(3)), max(1, S(3)), accent); break; }
+    case 8: { int sx = cx - S(4); int sy = cy - S(4); for (int t = 0; t < 8; t++) { float rad = t*45*0.0174533f; thickLine(g, sx+(int)lroundf(cosf(rad)*S(7)), sy+(int)lroundf(sinf(rad)*S(7)), sx+(int)lroundf(cosf(rad)*S(10)), sy+(int)lroundf(sinf(rad)*S(10)), w); } g->fillCircle(sx, sy, S(5), w); auto cloud = [&](uint16_t col, int pad) { g->fillCircle(cx-S(1), cy+S(7), S(5)+pad, col); g->fillCircle(cx+S(5), cy+S(5), S(6)+pad, col); g->fillCircle(cx+S(10), cy+S(8), S(4)+pad, col); g->fillRect(cx-S(1)-pad, cy+S(8)-pad, S(11)+2*pad, S(4)+2*pad, col); }; cloud(accent, 2); cloud(w, 0); break; }
+    case 9: { int s = S(7); int in = max(1, s - 2*max(1, S(2))); int off = max(1, S(2)); int fx[3] = {cx-S(11), cx+S(4), cx-S(11)}; int fy[3] = {cy-S(11), cy-S(11), cy+S(4)}; for (int f = 0; f < 3; f++) { g->fillRect(fx[f], fy[f], s, s, w); g->fillRect(fx[f]+off, fy[f]+off, in, in, accent); } g->fillRect(cx+S(4), cy+S(4), max(1, S(3)), max(1, S(3)), w); g->fillRect(cx+S(8), cy+S(8), max(1, S(3)), max(1, S(3)), w); g->fillRect(cx+S(8), cy+S(4), max(1, S(3)), max(1, S(3)), w); break; }
+    case 10: { g->drawRoundRect(cx-S(8), cy-S(10), S(16), S(15), S(5), w); g->fillRoundRect(cx-S(11), cy-S(2), S(22), S(17), S(3), w); g->fillCircle(cx, cy+S(4), max(1, S(2)), accent); g->fillRect(cx-max(1, S(1)), cy+S(5), max(1, S(2)), S(4), accent); break; }
+    default: { for (int t = 0; t < 8; t++) { float rad = t*45*0.0174533f; int x = cx+(int)lroundf(cosf(rad)*S(10)); int y = cy+(int)lroundf(sinf(rad)*S(10)); g->fillCircle(x, y, max(1, S(2.5f)), w); } g->fillCircle(cx, cy, S(8), w); g->fillCircle(cx, cy, S(3.5f), accent); break; }
   }
 }
 
-// Eased intro factor (0..1) for a row at distance d from the selected row.
-// Rows closer to the selection appear first, the rest follow in a short cascade.
 float introEase(float d) {
   if (introP >= 1.0f) return 1.0f;
   float p = introP * 1.5f - d * 0.15f;
   if (p < 0.0f) p = 0.0f;
   if (p > 1.0f) p = 1.0f;
   float q = 1.0f - p;
-  return 1.0f - q * q * q;                       // ease-out cubic
+  return 1.0f - q * q * q;
 }
 
 void drawAppRow(Adafruit_GFX *g, int i, float scroll) {
   float off = (float)i - scroll;
   int cy = LIST_CENTER_Y + (int)lroundf(off * ROW_H);
   if (cy < -40 || cy > 320) return;
-
   float d = fabsf(off);
   float dNear = fminf(d, 1.0f);
   float k = 1.0f - 0.2f * dNear;
-
   float e = introEase(d);
   int xo = (int)lroundf((1.0f - e) * 36.0f);
-
   int brI = 255 - (int)(70.0f * d);
   if (brI < 100) brI = 100;
   uint8_t br = (uint8_t)(brI * e);
-
   int R = (int)lroundf(ICON_R * k);
   uint16_t accent = dimc(appColor(i), br);
-
   g->fillCircle(ICON_CX + xo, cy, R, accent);
   drawGlyph(g, i, ICON_CX + xo, cy, k, br, accent);
-
   uint16_t tc = dimc(themeColor(C_WHITE), br);
   g->setTextSize(2);
   g->setTextWrap(false);
@@ -840,14 +657,10 @@ void drawAppRow(Adafruit_GFX *g, int i, float scroll) {
 }
 
 void drawScrollBar(Adafruit_GFX *g, float frac, int thumbH) {
-  const int x = 234;
-  const int top = 28;
-  const int trackH = 224;
-
+  const int x = 234; const int top = 28; const int trackH = 224;
   g->fillRoundRect(x, top, 3, trackH, 1, lightMode ? 0xDEFB : 0x2104);
   if (frac < 0) frac = 0;
   if (frac > 1) frac = 1;
-
   int ty = top + (int)((trackH - thumbH) * frac);
   g->fillRoundRect(x, ty, 3, thumbH, 1, themeColor(C_MUTED));
 }
@@ -881,28 +694,22 @@ void drawLineRow(Adafruit_GFX *g, int i, float scroll) {
   float off = (float)i - scroll;
   int cy = PAGE_CENTER_Y + (int)lroundf(off * PAGE_ROW_H);
   if (cy < -20 || cy > 300) return;
-
   float d = fabsf(off);
   float e = introEase(d);
   int xo = (int)lroundf((1.0f - e) * 30.0f);
-
   int brI = 255 - (int)(55.0f * d);
   if (brI < 70) brI = 70;
   uint8_t br = (uint8_t)(brI * e);
-
   String l = lines[i].l;
   String r = lines[i].r;
-
   if (r.length() > LINE_CHARS - 1) r = r.substring(0, LINE_CHARS - 1);
   int maxL = LINE_CHARS - (r.length() ? (int)r.length() + 1 : 0);
   if (maxL < 1) maxL = 1;
   if ((int)l.length() > maxL) l = l.substring(0, maxL);
-
   if (d < 0.5f) {
     int mb = (int)((255 - (int)(d * 510.0f)) * e);
     g->fillRoundRect(3, cy - 11, 3, 22, 1, dimc(themeColor(C_CYAN), (uint8_t)mb));
   }
-
   if (lines[i].big) {
     int bw = (int)l.length() * 24;
     int bx = (240 - bw) / 2;
@@ -910,7 +717,6 @@ void drawLineRow(Adafruit_GFX *g, int i, float scroll) {
     boldText(g, bx + xo, cy - 14, l, dimc(themeColor(lines[i].lc), br), 4, 2);
     return;
   }
-
   boldText(g, TEXT_LEFT_X + xo, cy - 7, l, dimc(themeColor(lines[i].lc), br), 2, 1);
   if (r.length()) {
     int rx = TEXT_RIGHT_X - (int)r.length() * 12;
@@ -1013,11 +819,7 @@ bool getLocalDateTime(int &Y, int &Mo, int &D, int &h, int &mi, int &s, int &wd)
 String tzLabel() {
   int m = abs(tzOffsetMin);
   String s = String("UTC") + (tzOffsetMin < 0 ? "-" : "+") + String(m / 60);
-  if (m % 60) {
-    s += ":";
-    if (m % 60 < 10) s += "0";
-    s += String(m % 60);
-  }
+  if (m % 60) { s += ":"; if (m % 60 < 10) s += "0"; s += String(m % 60); }
   return s;
 }
 
@@ -1036,18 +838,12 @@ static Adafruit_GFX *fg = nullptr;
 static int fox = 0, foy = 0, fr = 10;
 static uint16_t fcol = 0;
 
-static inline void fStamp(float x, float y) {
-  fg->fillCircle(fox + (int)lroundf(x), foy + (int)lroundf(y), fr, fcol);
-}
+static inline void fStamp(float x, float y) { fg->fillCircle(fox + (int)lroundf(x), foy + (int)lroundf(y), fr, fcol); }
 
 static void fLine(float x0, float y0, float x1, float y1) {
-  float dx = x1 - x0;
-  float dy = y1 - y0;
-  int n = (int)(sqrtf(dx * dx + dy * dy) / 2.0f) + 1;
-  for (int i = 0; i <= n; i++) {
-    float t = (float)i / (float)n;
-    fStamp(x0 + dx * t, y0 + dy * t);
-  }
+  float dx = x1 - x0, dy = y1 - y0;
+  int n = (int)(sqrtf(dx*dx + dy*dy) / 2.0f) + 1;
+  for (int i = 0; i <= n; i++) { float t = (float)i / (float)n; fStamp(x0 + dx*t, y0 + dy*t); }
 }
 
 static void fArc(float cx, float cy, float rx, float ry, float a0, float a1) {
@@ -1056,244 +852,127 @@ static void fArc(float cx, float cy, float rx, float ry, float a0, float a1) {
   int n = (int)(span * DEG2RAD * rmax / 2.0f) + 2;
   for (int i = 0; i <= n; i++) {
     float a = (a0 + (a1 - a0) * ((float)i / (float)n)) * DEG2RAD;
-    fStamp(cx + cosf(a) * rx, cy - sinf(a) * ry);
+    fStamp(cx + cosf(a)*rx, cy - sinf(a)*ry);
   }
 }
 
 static void faceDigitPath(int d) {
-  const float a  = FD_T / 2.0f;
-  const float L  = a;
-  const float R  = FD_W - a;
-  const float T  = a;
-  const float B  = FD_H - a;
-  const float cx = FD_W / 2.0f;
-  const float cy = FD_H / 2.0f;
-  const float rx = (R - L) / 2.0f;
-  const float H  = B - T;
-
+  const float a = FD_T/2.0f, L = a, R = FD_W - a, T = a, B = FD_H - a;
+  const float cx = FD_W/2.0f, cy = FD_H/2.0f;
+  const float rx = (R-L)/2.0f, H = B-T;
   switch (d) {
-    case 0: fArc(cx, cy, rx, H / 2.0f, 0, 360); break;
-    case 1: fLine(cx - 20, T + 16, cx + 6, T + 2); fLine(cx + 6, T + 2, cx + 6, B); break;
-    case 2: {
-      float ry = H * 0.28f;
-      float cyT = T + ry;
-      fArc(cx, cyT, rx, ry, 165, -35);
-      fLine(cx + cosf(-35 * DEG2RAD) * rx, cyT + sinf(35 * DEG2RAD) * ry, L, B);
-      fLine(L, B, R, B);
-      break;
-    }
-    case 3: {
-      float ryt = H * 0.25f; float ryb = H * 0.27f;
-      fArc(cx, T + ryt, rx * 0.92f, ryt, 160, -90);
-      fArc(cx, B - ryb, rx, ryb, 90, -160);
-      break;
-    }
-    case 4: {
-      float xv = R - 14;
-      fLine(xv, T, xv, B);
-      fLine(xv, T, L, cy + 12);
-      fLine(L, cy + 12, R, cy + 12);
-      break;
-    }
-    case 5: {
-      float ryb = (B - (cy - 8)) / 2.0f;
-      float cyB = B - ryb;
-      float sx = cx + cosf(150 * DEG2RAD) * rx;
-      float sy = cyB - sinf(150 * DEG2RAD) * ryb;
-      fLine(R - 4, T, L + 4, T);
-      fLine(L + 4, T, sx, sy);
-      fArc(cx, cyB, rx, ryb, 150, -150);
-      break;
-    }
-    case 6: {
-      float ryb = H * 0.30f; float cyB = B - ryb;
-      fArc(cx, cyB, rx, ryb, 0, 360);
-      fArc(R, cyB, R - L, cyB - T, 180, 80);
-      break;
-    }
-    case 7: fLine(L, T, R, T); fLine(R, T, cx - 10, B); break;
-    case 8: {
-      float ry1 = H * 0.235f; float ry2 = H * 0.275f;
-      fArc(cx, T + ry1, rx * 0.85f, ry1, 0, 360);
-      fArc(cx, B - ry2, rx, ry2, 0, 360);
-      break;
-    }
-    default: {
-      float ryt = H * 0.30f; float cyT = T + ryt;
-      fArc(cx, cyT, rx, ryt, 0, 360);
-      fArc(L, cyT, R - L, B - cyT, 0, -100);
-      break;
-    }
+    case 0: fArc(cx, cy, rx, H/2.0f, 0, 360); break;
+    case 1: fLine(cx-20, T+16, cx+6, T+2); fLine(cx+6, T+2, cx+6, B); break;
+    case 2: { float ry = H*0.28f; float cyT = T + ry; fArc(cx, cyT, rx, ry, 165, -35); fLine(cx+cosf(-35*DEG2RAD)*rx, cyT+sinf(35*DEG2RAD)*ry, L, B); fLine(L, B, R, B); break; }
+    case 3: { float ryt = H*0.25f; float ryb = H*0.27f; fArc(cx, T+ryt, rx*0.92f, ryt, 160, -90); fArc(cx, B-ryb, rx, ryb, 90, -160); break; }
+    case 4: { float xv = R-14; fLine(xv, T, xv, B); fLine(xv, T, L, cy+12); fLine(L, cy+12, R, cy+12); break; }
+    case 5: { float ryb = (B-(cy-8))/2.0f; float cyB = B-ryb; float sx = cx+cosf(150*DEG2RAD)*rx; float sy = cyB-sinf(150*DEG2RAD)*ryb; fLine(R-4, T, L+4, T); fLine(L+4, T, sx, sy); fArc(cx, cyB, rx, ryb, 150, -150); break; }
+    case 6: { float ryb = H*0.30f; float cyB = B-ryb; fArc(cx, cyB, rx, ryb, 0, 360); fArc(R, cyB, R-L, cyB-T, 180, 80); break; }
+    case 7: fLine(L, T, R, T); fLine(R, T, cx-10, B); break;
+    case 8: { float ry1 = H*0.235f; float ry2 = H*0.275f; fArc(cx, T+ry1, rx*0.85f, ry1, 0, 360); fArc(cx, B-ry2, rx, ry2, 0, 360); break; }
+    default: { float ryt = H*0.30f; float cyT = T+ryt; fArc(cx, cyT, rx, ryt, 0, 360); fArc(L, cyT, R-L, B-cyT, 0, -100); break; }
   }
 }
 
 static void drawFaceDigit(Adafruit_GFX *g, int d, int x, int y, uint16_t col) {
   fg = g; fox = x; foy = y;
-  fr = FD_T / 2 + FD_O; fcol = 0x0000; faceDigitPath(d);
-  fr = FD_T / 2; fcol = col; faceDigitPath(d);
+  fr = FD_T/2 + FD_O; fcol = 0x0000; faceDigitPath(d);
+  fr = FD_T/2; fcol = col; faceDigitPath(d);
 }
 
 static void drawCalIcon(Adafruit_GFX *g, int x, int y, uint16_t c) {
-  g->drawRoundRect(x, y + 2, 16, 14, 2, c);
-  g->fillRect(x, y + 2, 16, 4, c);
-  g->fillRect(x + 3, y, 2, 4, c);
-  g->fillRect(x + 11, y, 2, 4, c);
+  g->drawRoundRect(x, y+2, 16, 14, 2, c); g->fillRect(x, y+2, 16, 4, c);
+  g->fillRect(x+3, y, 2, 4, c); g->fillRect(x+11, y, 2, 4, c);
 }
-
 static void drawSatIcon(Adafruit_GFX *g, int x, int y, uint16_t c) {
-  g->fillRect(x,      y + 10, 4, 6,  c);
-  g->fillRect(x + 6,  y + 5,  4, 11, c);
-  g->fillRect(x + 12, y,      4, 16, c);
+  g->fillRect(x, y+10, 4, 6, c); g->fillRect(x+6, y+5, 4, 11, c); g->fillRect(x+12, y, 4, 16, c);
 }
-
 static void drawThermIcon(Adafruit_GFX *g, int x, int y, uint16_t c) {
-  g->fillRoundRect(x + 3, y, 5, 12, 2, c);
-  g->fillCircle(x + 5, y + 13, 4, c);
+  g->fillRoundRect(x+3, y, 5, 12, 2, c); g->fillCircle(x+5, y+13, 4, c);
 }
 
 uint32_t lastFaceKey = 0xFFFFFFFF;
-int faceSats() {
-  return gps.satellites.isValid() ? (int)gps.satellites.value() : 0;
-}
+int faceSats() { return gps.satellites.isValid() ? (int)gps.satellites.value() : 0; }
 
 void faceUpdate() {
   int Y, Mo, D, h, mi, s, wd;
   uint32_t key = 0;
-  if (getLocalDateTime(Y, Mo, D, h, mi, s, wd)) {
-    key = (uint32_t)(((Mo * 32 + D) * 1440) + h * 60 + mi) + 1;
-  }
+  if (getLocalDateTime(Y, Mo, D, h, mi, s, wd)) key = (uint32_t)(((Mo*32 + D)*1440) + h*60 + mi) + 1;
   key = key * 131u + (uint32_t)faceSats();
   key = key * 997u + (uint32_t)(wxState == 3 ? (int)lroundf(wxTemp) + 100 : 0);
-  if (key != lastFaceKey) {
-    lastFaceKey = key;
-    uiDirty = true;
-  }
+  if (key != lastFaceKey) { lastFaceKey = key; uiDirty = true; }
 }
 
 void renderFace() {
   Adafruit_GFX *g = canvasReady ? (Adafruit_GFX *)canvas : (Adafruit_GFX *)&lcd;
   g->fillScreen(0x0000);
-
-  const uint16_t cPink   = rgb565(246, 143, 170);
-  const uint16_t cBlue   = rgb565(134, 176, 236);
-  const uint16_t cWhite  = rgb565(236, 236, 242);
-  const uint16_t cPurple = rgb565(196, 134, 236);
-  const uint16_t cInfo   = rgb565(140, 180, 255);
-
+  const uint16_t cPink = rgb565(246, 143, 170), cBlue = rgb565(134, 176, 236),
+                 cWhite = rgb565(236, 236, 242), cPurple = rgb565(196, 134, 236),
+                 cInfo = rgb565(140, 180, 255);
   int Y, Mo, D, h, mi, s, wd;
   if (getLocalDateTime(Y, Mo, D, h, mi, s, wd)) {
-    int hh = h;
-    const char *ap = "";
-    if (!CLOCK_24H) {
-      ap = (h >= 12) ? "PM" : "AM";
-      hh = h % 12;
-      if (hh == 0) hh = 12;
-    }
-    int dig[4] = { hh / 10, hh % 10, mi / 10, mi % 10 };
-    const int dx[4] = { 20, 106, 48, 134 };
-    const int dy[4] = { 64,  44, 134, 114 };
+    int hh = h; const char *ap = "";
+    if (!CLOCK_24H) { ap = (h >= 12) ? "PM" : "AM"; hh = h % 12; if (hh == 0) hh = 12; }
+    int dig[4] = { hh/10, hh%10, mi/10, mi%10 };
+    const int dx[4] = { 20, 106, 48, 134 }, dy[4] = { 64, 44, 134, 114 };
     const uint16_t dc[4] = { cPink, cBlue, cWhite, cPurple };
-
     for (int i = 0; i < 4; i++) drawFaceDigit(g, dig[i], dx[i], dy[i], dc[i]);
-
-    String wd3 = String(WEEKDAYS[wd]).substring(0, 3);
-    String mo3 = String(MONTHS[Mo - 1]).substring(0, 3);
-    wd3.toUpperCase();
-    mo3.toUpperCase();
+    String wd3 = String(WEEKDAYS[wd]).substring(0, 3), mo3 = String(MONTHS[Mo-1]).substring(0, 3);
+    wd3.toUpperCase(); mo3.toUpperCase();
     String ds = wd3 + " " + String(D) + " " + mo3;
-    int total = 22 + (int)ds.length() * 12;
-    int sx = (240 - total) / 2;
-
-    drawCalIcon(g, sx, 12, C_WHITE);
-    boldText(g, sx + 22, 14, ds, cInfo, 2, 1);
-
-    drawSatIcon(g, 12, 254, C_WHITE);
-    boldText(g, 34, 254, String(faceSats()), cInfo, 2, 1);
-
+    int total = 22 + (int)ds.length()*12; int sx = (240-total)/2;
+    drawCalIcon(g, sx, 12, C_WHITE); boldText(g, sx+22, 14, ds, cInfo, 2, 1);
+    drawSatIcon(g, 12, 254, C_WHITE); boldText(g, 34, 254, String(faceSats()), cInfo, 2, 1);
     String mid = CLOCK_24H ? tzLabel() : String(ap);
-    int mw = (int)mid.length() * 12;
-    boldText(g, (240 - mw) / 2, 254, mid, C_MUTED, 2, 1);
-
+    int mw = (int)mid.length()*12; boldText(g, (240-mw)/2, 254, mid, C_MUTED, 2, 1);
     String t = (wxState == 3) ? String((int)lroundf(wxTemp)) + "C" : String("--");
-    int ttw = (int)t.length() * 12;
-    boldText(g, 228 - ttw, 254, t, cInfo, 2, 1);
-    drawThermIcon(g, 228 - ttw - 18, 252, C_WHITE);
+    int ttw = (int)t.length()*12; boldText(g, 228-ttw, 254, t, cInfo, 2, 1);
+    drawThermIcon(g, 228-ttw-18, 252, C_WHITE);
   } else {
     boldText(g, 24, 112, "Waiting for time", C_YELLOW, 2, 1);
     boldText(g, 12, 146, gps.charsProcessed() ? "GPS: NO FIX" : "GPS: NO DATA", C_RED, 2, 1);
     boldText(g, 12, 176, "Sats: " + String(faceSats()), C_WHITE, 2, 1);
-    g->setTextSize(1);
-    g->setTextColor(C_MUTED);
-    g->setCursor(12, 214);
-    g->print("Weather app syncs NTP time");
+    g->setTextSize(1); g->setTextColor(C_MUTED); g->setCursor(12, 214); g->print("Weather app syncs NTP time");
   }
-
   flushCanvas();
 }
 
 // ======================= WI-FI RADAR =======================
-// Passive probe-request sniffer (same idea as mode 1 of the ESP8266 code).
-// Every phone/laptop that is looking for a Wi-Fi network sends probe requests;
-// each unique transmitter MAC becomes a dot on the radar. Closer = stronger RSSI = nearer the centre.
 #define RADAR_MAX 10
 struct RadarTarget {
-  uint8_t mac[6];
-  int rssi;
-  float angle;
-  float dist;                 // smoothed distance from the centre (animated)
-  unsigned long lastSeen;
-  bool active;
-  bool fresh;                 // true = jump straight to the real distance on first draw
+  uint8_t mac[6]; int rssi; float angle, dist; unsigned long lastSeen; bool active, fresh;
 };
 RadarTarget radarT[RADAR_MAX];
 portMUX_TYPE radarMux = portMUX_INITIALIZER_UNLOCKED;
 volatile uint32_t radarPkts = 0;
 volatile bool radarBlip = false;
 uint8_t radarChan = 1;
-unsigned long radarLastHop = 0;
-unsigned long radarLastPrune = 0;
+unsigned long radarLastHop = 0, radarLastPrune = 0;
 const unsigned long RADAR_TTL_MS = 6000;
 
 static void radarRegister(const uint8_t *mac, int rssi) {
   unsigned long now = millis();
   portENTER_CRITICAL(&radarMux);
   int idx = -1;
-  for (int i = 0; i < RADAR_MAX; i++) {
-    if (radarT[i].active && memcmp(radarT[i].mac, mac, 6) == 0) { idx = i; break; }
-  }
-  if (idx < 0) {
-    for (int i = 0; i < RADAR_MAX; i++) {
-      if (!radarT[i].active) { idx = i; break; }
-    }
-  }
-  if (idx < 0) {                                  // full: replace the oldest one
-    idx = 0;
-    for (int i = 1; i < RADAR_MAX; i++) {
-      if (radarT[i].lastSeen < radarT[idx].lastSeen) idx = i;
-    }
-    radarT[idx].active = false;
-  }
+  for (int i = 0; i < RADAR_MAX; i++) if (radarT[i].active && memcmp(radarT[i].mac, mac, 6) == 0) { idx = i; break; }
+  if (idx < 0) for (int i = 0; i < RADAR_MAX; i++) if (!radarT[i].active) { idx = i; break; }
+  if (idx < 0) { idx = 0; for (int i = 1; i < RADAR_MAX; i++) if (radarT[i].lastSeen < radarT[idx].lastSeen) idx = i; radarT[idx].active = false; }
   memcpy(radarT[idx].mac, mac, 6);
   radarT[idx].rssi = rssi;
   radarT[idx].lastSeen = now;
-  if (!radarT[idx].active) {
-    radarT[idx].angle = (float)random(360) * DEG2RAD;
-    radarT[idx].fresh = true;
-  }
+  if (!radarT[idx].active) { radarT[idx].angle = (float)random(360) * DEG2RAD; radarT[idx].fresh = true; }
   radarT[idx].active = true;
   portEXIT_CRITICAL(&radarMux);
-  radarPkts = radarPkts + 1;
-  radarBlip = true;
+  radarPkts++; radarBlip = true;
 }
 
-// Runs in the Wi-Fi task: keep it short
 static void radarSniffer(void *buf, wifi_promiscuous_pkt_type_t type) {
   if (type != WIFI_PKT_MGMT) return;
   const wifi_promiscuous_pkt_t *pkt = (const wifi_promiscuous_pkt_t *)buf;
   if (pkt->rx_ctrl.sig_len < 24) return;
   const uint8_t *p = pkt->payload;
-  if (p[0] != 0x40) return;                       // 0x40 = probe request
-  radarRegister(&p[10], pkt->rx_ctrl.rssi);       // addr2 = transmitter MAC
+  if (p[0] != 0x40) return;
+  radarRegister(&p[10], pkt->rx_ctrl.rssi);
 }
 
 void radarClear() {
@@ -1303,19 +982,12 @@ void radarClear() {
 }
 
 bool radarStart() {
-  if (trackerOn) return false;                    // tracker needs the Wi-Fi link
+  if (trackerOn) return false;
   if (wifiStarted) { WiFi.scanDelete(); wifiStarted = false; }
-  apState = 0;
-  apHold = false;
-  WiFi.persistent(false);
-  WiFi.mode(WIFI_STA);
-  WiFi.setAutoReconnect(false);
+  apState = 0; apHold = false;
+  WiFi.persistent(false); WiFi.mode(WIFI_STA); WiFi.setAutoReconnect(false);
   WiFi.disconnect(false, false);
-  radarClear();
-  radarPkts = 0;
-  radarBlip = false;
-  radarChan = 1;
-  radarLastHop = millis();
+  radarClear(); radarPkts = 0; radarBlip = false; radarChan = 1; radarLastHop = millis();
   esp_wifi_set_promiscuous_rx_cb(&radarSniffer);
   wifi_promiscuous_filter_t filt = {};
   filt.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT;
@@ -1335,22 +1007,12 @@ void radarStop() {
 void pollRadar() {
   if (!radarOn) return;
   unsigned long now = millis();
-
-  if (now - radarLastHop >= 180) {
-    radarLastHop = now;
-    radarChan = (radarChan % 13) + 1;
-    esp_wifi_set_channel(radarChan, WIFI_SECOND_CHAN_NONE);
-  }
-  if (radarBlip) {
-    radarBlip = false;
-    ledFlash(0, 255, 0, 60);
-  }
+  if (now - radarLastHop >= 180) { radarLastHop = now; radarChan = (radarChan % 13) + 1; esp_wifi_set_channel(radarChan, WIFI_SECOND_CHAN_NONE); }
+  if (radarBlip) { radarBlip = false; ledFlash(0, 255, 0, 60); }
   if (now - radarLastPrune >= 250) {
     radarLastPrune = now;
     portENTER_CRITICAL(&radarMux);
-    for (int i = 0; i < RADAR_MAX; i++) {
-      if (radarT[i].active && now - radarT[i].lastSeen > RADAR_TTL_MS) radarT[i].active = false;
-    }
+    for (int i = 0; i < RADAR_MAX; i++) if (radarT[i].active && now - radarT[i].lastSeen > RADAR_TTL_MS) radarT[i].active = false;
     portEXIT_CRITICAL(&radarMux);
   }
 }
@@ -1358,89 +1020,236 @@ void pollRadar() {
 void renderRadar() {
   Adafruit_GFX *g = canvasReady ? (Adafruit_GFX *)canvas : (Adafruit_GFX *)&lcd;
   g->fillScreen(bgColor());
-
   const int cx = 120, cy = 142, R = 98;
   const uint16_t base = themeColor(C_GREEN);
   const uint16_t ring = dimc(base, 85);
-
-  g->drawCircle(cx, cy, R / 3, ring);
-  g->drawCircle(cx, cy, (R * 2) / 3, ring);
-  g->drawCircle(cx, cy, R, ring);
-  g->drawFastHLine(cx - R, cy, 2 * R + 1, ring);
-  g->drawFastVLine(cx, cy - R, 2 * R + 1, ring);
-
+  g->drawCircle(cx, cy, R/3, ring); g->drawCircle(cx, cy, (R*2)/3, ring); g->drawCircle(cx, cy, R, ring);
+  g->drawFastHLine(cx-R, cy, 2*R+1, ring); g->drawFastVLine(cx, cy-R, 2*R+1, ring);
   unsigned long now = millis();
-
-  // sweep line with a long, smooth fading trail
   float sw = (float)(now % 2400UL) / 2400.0f * 6.2831853f;
   for (int k = 11; k >= 0; k--) {
-    float a = sw - k * 0.06f;
-    int br = 255 - k * 20;
-    g->drawLine(cx, cy, cx + (int)lroundf(cosf(a) * R), cy + (int)lroundf(sinf(a) * R),
-                dimc(base, (uint8_t)br));
+    float a = sw - k*0.06f; int br = 255 - k*20;
+    g->drawLine(cx, cy, cx + (int)lroundf(cosf(a)*R), cy + (int)lroundf(sinf(a)*R), dimc(base, (uint8_t)br));
   }
   g->fillCircle(cx, cy, 3, base);
-
-  // targets (copied under lock, the Wi-Fi task keeps writing)
   RadarTarget snap[RADAR_MAX];
-  portENTER_CRITICAL(&radarMux);
-  memcpy(snap, radarT, sizeof(snap));
-  portEXIT_CRITICAL(&radarMux);
-
-  int active = 0;
-  int best = -100;
+  portENTER_CRITICAL(&radarMux); memcpy(snap, radarT, sizeof(snap)); portEXIT_CRITICAL(&radarMux);
+  int active = 0, best = -100;
   for (int i = 0; i < RADAR_MAX; i++) {
     if (!snap[i].active) continue;
     unsigned long age = now - snap[i].lastSeen;
     if (age > RADAR_TTL_MS) continue;
-    active++;
-    if (snap[i].rssi > best) best = snap[i].rssi;
-
-    float t = (float)(snap[i].rssi + 95) / 60.0f;       // -95 dBm = edge, -35 dBm = centre
-    if (t < 0) t = 0;
-    if (t > 1) t = 1;
+    active++; if (snap[i].rssi > best) best = snap[i].rssi;
+    float t = (float)(snap[i].rssi + 95) / 60.0f;
+    if (t < 0) t = 0; if (t > 1) t = 1;
     float goal = (float)(R - 8) - t * (float)(R - 16);
-
-    // glide towards the real distance instead of jumping
     float cur = (radarT[i].fresh || radarT[i].dist <= 0.0f) ? goal : radarT[i].dist;
     cur += (goal - cur) * 0.18f;
-    radarT[i].dist = cur;
-    radarT[i].fresh = false;
-
-    int tx = cx + (int)lroundf(cosf(snap[i].angle) * cur);
-    int ty = cy + (int)lroundf(sinf(snap[i].angle) * cur);
-
+    radarT[i].dist = cur; radarT[i].fresh = false;
+    int tx = cx + (int)lroundf(cosf(snap[i].angle)*cur);
+    int ty = cy + (int)lroundf(sinf(snap[i].angle)*cur);
     int br = 255 - (int)(age * 150UL / RADAR_TTL_MS);
     uint16_t col = dimc(themeColor(rssiColor(snap[i].rssi)), (uint8_t)br);
     g->fillCircle(tx, ty, 4, col);
     if (age < 600) g->drawCircle(tx, ty, 5 + (int)(age / 60), col);
   }
-
-  // header
   boldText(g, 12, 8, "RADAR", themeColor(C_CYAN), 2, 1);
   String ch = "CH " + String(radarChan);
-  boldText(g, 228 - (int)ch.length() * 12, 8, ch, themeColor(C_WHITE), 2, 1);
-
-  // footer
+  boldText(g, 228 - (int)ch.length()*12, 8, ch, themeColor(C_WHITE), 2, 1);
   boldText(g, 12, 252, "TGT " + String(active), themeColor(C_WHITE), 2, 1);
   String rs = active ? String(best) + "dBm" : String("SWEEP");
-  boldText(g, 228 - (int)rs.length() * 12, 252, rs, themeColor(active ? rssiColor(best) : C_MUTED), 2, 1);
-
+  boldText(g, 228 - (int)rs.length()*12, 252, rs, themeColor(active ? rssiColor(best) : C_MUTED), 2, 1);
   flushCanvas();
 }
+
+// ===== DEAUTH — renderDeauth =====
+void renderDeauth() {
+  Adafruit_GFX *g = canvasReady ? (Adafruit_GFX *)canvas : (Adafruit_GFX *)&lcd;
+  g->fillScreen(bgColor());
+  for (int i = 0; i < lineCount; i++) drawLineRow(g, i, scrollPos);
+  if (lineCount > 6) {
+    int thumbH = 224 * 6 / lineCount;
+    if (thumbH < 16) thumbH = 16;
+    drawScrollBar(g, scrollPos / (float)(lineCount - 1), thumbH);
+  }
+  flushCanvas();
+}
+// ==================================
+
+// ================= EVIL PORTAL =================
+void buildEvilPortal() {
+  startLines();
+  addLine("Evil Portal", evilPortalIsRunning() ? "ON" : "OFF",
+          C_WHITE, evilPortalIsRunning() ? C_RED : C_MUTED);
+  addWrapped("LAB USE ONLY", C_RED);
+  if (evilPortalIsRunning()) {
+    addKV("SSID", "Free Wi-Fi", C_CYAN);
+    addKV("IP", evilPortalGetIP(), C_WHITE);
+    addKV("Clients", String(evilPortalGetClientCount()), C_WHITE);
+    addKV("Requests", String(evilPortalGetRequestCount()), C_WHITE);
+    addKV("Captured", String(evilPortalCaptureCount()), C_YELLOW);
+    for (int i = 0; i < evilPortalCaptureCount() && i < 5; i++) {
+      addLine("> " + evilPortalGetCapture(i), "", C_GREEN, C_GREEN);
+    }
+    addLine("> Stop portal", "", C_RED, C_RED);
+  } else {
+    addLine("> Start portal", "", C_GREEN, C_GREEN);
+  }
+  finishLines();
+}
+void renderEvilPortal() {
+  Adafruit_GFX* g = canvasReady ? (Adafruit_GFX*)canvas : (Adafruit_GFX*)&lcd;
+  g->fillScreen(bgColor());
+  for (int i = 0; i < lineCount; i++) drawLineRow(g, i, scrollPos);
+  flushCanvas();
+}
+
+// ================= SNIFFER =================
+void buildSniffer() {
+  startLines();
+  addLine("Sniffer", snifferIsRunning() ? "LIVE" : "OFF",
+          C_WHITE, snifferIsRunning() ? C_GREEN : C_MUTED);
+  if (snifferIsRunning()) {
+    addKV("Channel", String(snifferCurrentChannel()), C_CYAN);
+    addKV("Total", String(snifferTotalFrames()), C_WHITE);
+    addKV("Mgmt", String(snifferMgmtFrames()), C_WHITE);
+    addKV("Ctrl", String(snifferCtrlFrames()), C_WHITE);
+    addKV("Data", String(snifferDataFrames()), C_WHITE);
+    addKV("Probes", String(snifferProbeRequests()), C_YELLOW);
+    addKV("Beacons", String(snifferBeacons()), C_WHITE);
+    addKV("EAPOL", String(snifferEAPOL()), C_YELLOW);
+    addKV("Rate", String((int)snifferRateFps()) + " fps", C_CYAN);
+    addLine("> Stop sniffer", "", C_RED, C_RED);
+  } else {
+    addLine("> Start sniffer", "", C_GREEN, C_GREEN);
+    addWrapped("Passive capture", C_MUTED);
+  }
+  finishLines();
+}
+void renderSniffer() {
+  Adafruit_GFX* g = canvasReady ? (Adafruit_GFX*)canvas : (Adafruit_GFX*)&lcd;
+  g->fillScreen(bgColor());
+  for (int i = 0; i < lineCount; i++) drawLineRow(g, i, scrollPos);
+  flushCanvas();
+}
+
+// ================= CHANNEL ANALYZER =================
+void buildChannelAnalyzer() {
+  startLines();
+  addLine("Ch Analyzer", channelAnalyzerIsRunning() ? "LIVE" : "OFF",
+          C_WHITE, channelAnalyzerIsRunning() ? C_CYAN : C_MUTED);
+  if (channelAnalyzerIsRunning()) {
+    addKV("APs", String(channelTotalAPs()), C_WHITE);
+    addKV("Clients", String(channelTotalClients()), C_YELLOW);
+    addKV("Best ch", String(channelBestChannel()), C_GREEN);
+    addLine("> Stop scan", "", C_RED, C_RED);
+  } else {
+    addLine("> Start scan", "", C_GREEN, C_GREEN);
+    addWrapped("Reads beacon frames", C_MUTED);
+  }
+  finishLines();
+}
+void renderChannelAnalyzer() {
+  Adafruit_GFX* g = canvasReady ? (Adafruit_GFX*)canvas : (Adafruit_GFX*)&lcd;
+  g->fillScreen(bgColor());
+  if (!channelAnalyzerIsRunning()) {
+    for (int i = 0; i < lineCount; i++) drawLineRow(g, i, scrollPos);
+    flushCanvas(); return;
+  }
+  boldText(g, 12, 8, "CHANNEL ANALYZER", themeColor(C_CYAN), 2, 1);
+  const int chartX = 20, chartY = 260, chartH = 200, barW = 14, gap = 2;
+  for (int ch = 1; ch <= 13; ch++) {
+    float util = channelUtilization(ch);
+    int barH = (int)(util * chartH);
+    int x = chartX + (ch - 1) * (barW + gap);
+    int y = chartY - barH;
+    uint16_t col = (util > 0.7f) ? C_RED : (util > 0.4f ? C_YELLOW : C_GREEN);
+    g->fillRect(x, y, barW, barH, col);
+    g->drawRect(x, y, barW, barH, themeColor(C_MUTED));
+    g->setTextSize(1); g->setTextColor(themeColor(C_WHITE));
+    g->setCursor(x + 3, chartY + 4); g->print(String(ch));
+    int aps = channelAPCount(ch);
+    if (aps > 0) { g->setCursor(x + 2, y - 10); g->print(String(aps)); }
+  }
+  boldText(g, 12, 275 - 14, "Best: ch " + String(channelBestChannel()), themeColor(C_GREEN), 1, 0);
+  flushCanvas();
+}
+
+// ================= JAM DETECT =================
+void buildJamDetect() {
+  startLines();
+  int lvl = jamDetectThreatLevel();
+  uint16_t col = lvl > 60 ? C_RED : (lvl > 30 ? C_YELLOW : C_GREEN);
+  addLine("Jam Detect", jamDetectIsJamming() ? "ATTACK" : "CLEAR", C_WHITE, col);
+  if (jamDetectIsRunning()) {
+    addKV("Threat", String(lvl) + "%", col);
+    addKV("Channel", String(jamDetectCurrentChannel()), C_CYAN);
+    addKV("Deauth", String(jamDetectDeauthCount()), C_WHITE);
+    addKV("Disassoc", String(jamDetectDisassocCount()), C_WHITE);
+    addKV("Auth", String(jamDetectAuthFloodCount()), C_WHITE);
+    String att = jamDetectLastAttackerMAC();
+    if (att.length()) addKV("Attacker", att, C_RED);
+    addLine("> Stop", "", C_RED, C_RED);
+  } else {
+    addLine("> Start", "", C_GREEN, C_GREEN);
+    addWrapped("Detects deauth attacks", C_MUTED);
+  }
+  finishLines();
+}
+void renderJamDetect() {
+  Adafruit_GFX* g = canvasReady ? (Adafruit_GFX*)canvas : (Adafruit_GFX*)&lcd;
+  g->fillScreen(bgColor());
+  for (int i = 0; i < lineCount; i++) drawLineRow(g, i, scrollPos);
+  flushCanvas();
+}
+// ===============================================
+// ================= BEACON SPAM =================
+void buildBeaconSpam() {
+  startLines();
+  addLine("Beacon Spam", beaconSpamIsRunning() ? "ON" : "OFF",
+          C_WHITE, beaconSpamIsRunning() ? C_RED : C_MUTED);
+  addWrapped("LAB USE ONLY", C_RED);
+  if (beaconSpamIsRunning()) {
+    addKV("SSIDs", String(beaconSpamSsidCount()), C_YELLOW);
+    addKV("Channel", String(beaconSpamChannel()), C_CYAN);
+    addKV("Frames", String(beaconSpamFrameCount()), C_WHITE);
+    addKV("Rate", String((int)beaconSpamRateFps()) + " fps", C_CYAN);
+    addKV("Now", beaconSpamCurrentSsid(), C_GREEN);
+    addLine("> Stop spam", "", C_RED, C_RED);
+  } else {
+    addLine("> Start 50 SSIDs", "", C_GREEN, C_GREEN);
+    addLine("> Start 100 SSIDs", "", C_GREEN, C_GREEN);
+    addKV("Channel", String(beaconSpamChannel()), C_CYAN);
+    addLine("> Cycle channel", "", C_CYAN, C_CYAN);
+  }
+  finishLines();
+}
+
+void renderBeaconSpam() {
+  Adafruit_GFX* g = canvasReady ? (Adafruit_GFX*)canvas : (Adafruit_GFX*)&lcd;
+  g->fillScreen(bgColor());
+  for (int i = 0; i < lineCount; i++) drawLineRow(g, i, scrollPos);
+  flushCanvas();
+}
+// ===============================================
 
 void renderUI() {
   if (page == MENU) renderMenu();
   else if (page == FACE_PAGE) renderFace();
   else if (kbActive()) renderKeyboard();
   else if (radarActive()) renderRadar();
+  // ===== DEAUTH =====
+  else if (deauthActive()) renderDeauth();
+  // ==================
+  else if (evilPortalActive())      renderEvilPortal();
+  else if (snifferActive())         renderSniffer();
+  else if (channelAnalyzerActive()) renderChannelAnalyzer();
+  else if (jamDetectActive())       renderJamDetect();
+  else if (beaconSpamActive())      renderBeaconSpam();
   else if (qrActive()) renderQR();
   else if (page == NRF24_PAGE && subView == 2) renderNRFSpectrum();
   else renderPage();
 }
-
-// Draws the current screen fully visible (no intro fade). Used for "Scanning..." / "Connecting..."
-// status screens that are shown right before a blocking operation, so they never appear blank.
 void renderUIStatic() {
   float saved = introP;
   introP = 1.0f;
@@ -1448,35 +1257,23 @@ void renderUIStatic() {
   introP = saved;
 }
 
-// ---------------- animation engine ----------------
-// * critically damped spring for list scrolling (no stepping, no overshoot, follows direction changes smoothly)
-// * time based (dt), so the speed is identical no matter how long a frame takes
-// * intro cascade whenever a page / sub menu / detail view opens
 void animateUI() {
   unsigned long now = millis();
   if (now - lastFrame < FRAME_MS) return;
-
   float dt = (float)(now - lastAnimMs) / 1000.0f;
   lastAnimMs = now;
   if (dt < 0.001f) dt = 0.001f;
   if (dt > 0.05f) dt = 0.05f;
-
-  // detect a view change (page, sub menu, password screen, detail view) and restart the intro
   static uint32_t lastViewKey = 0xFFFFFFFF;
   uint32_t viewKey = (uint32_t)page * 10000u + (uint32_t)(subView & 15) * 1000u +
                      (uint32_t)(apStage & 3) * 100u + (wifiDetailView ? 10u : 0u) + (bleDetailView ? 20u : 0u) +
                      (qrShowing ? 40u : 0u);
-  if (viewKey != lastViewKey) {
-    lastViewKey = viewKey;
-    introP = 0.0f;
-  }
-
+  if (viewKey != lastViewKey) { lastViewKey = viewKey; introP = 0.0f; }
   float target = (page == MENU) ? (float)selected : (float)pageSel;
   float diff = target - scrollPos;
-
   if (fabsf(diff) > 0.002f || fabsf(scrollVel) > 0.01f) {
     const float K = SCROLL_K;
-    const float C = 2.0f * sqrtf(K);               // critical damping
+    const float C = 2.0f * sqrtf(K);
     int steps = (int)(dt / 0.006f) + 1;
     float h = dt / (float)steps;
     for (int i = 0; i < steps; i++) {
@@ -1484,59 +1281,42 @@ void animateUI() {
       scrollVel += acc * h;
       scrollPos += scrollVel * h;
     }
-    if (fabsf(target - scrollPos) < 0.002f && fabsf(scrollVel) < 0.02f) {
-      scrollPos = target;
-      scrollVel = 0.0f;
-    }
+    if (fabsf(target - scrollPos) < 0.002f && fabsf(scrollVel) < 0.02f) { scrollPos = target; scrollVel = 0.0f; }
     uiDirty = true;
   }
-
-  if (introP < 1.0f) {
-    introP += dt / INTRO_SECS;
-    if (introP > 1.0f) introP = 1.0f;
-    uiDirty = true;
-  }
-
-  if (radarActive()) uiDirty = true;            // radar sweep animates continuously
-  if (uiDirty) {
-    uiDirty = false;
-    lastFrame = millis();
-    renderUI();
-  }
+  if (introP < 1.0f) { introP += dt / INTRO_SECS; if (introP > 1.0f) introP = 1.0f; uiDirty = true; }
+    if (radarActive()) uiDirty = true;
+  // ===== NEW WIFI MODES: live refresh =====
+  if (evilPortalActive() && evilPortalIsRunning()) uiDirty = true;
+  if (snifferActive() && snifferIsRunning()) uiDirty = true;
+  if (channelAnalyzerActive() && channelAnalyzerIsRunning()) uiDirty = true;
+  if (jamDetectActive() && jamDetectIsRunning()) uiDirty = true;
+  if (beaconSpamActive() && beaconSpamIsRunning()) uiDirty = true;
+  // ========================================
+  if (uiDirty) {uiDirty = false; lastFrame = millis(); renderUI(); }
 }
 
 void mergeWifiResults(int n) {
   for (int i = 0; i < n; i++) {
-    String ssid  = WiFi.SSID(i);
+    String ssid = WiFi.SSID(i);
     String bssid = WiFi.BSSIDstr(i);
-    int rssi     = WiFi.RSSI(i);
-    int ch       = WiFi.channel(i);
+    int rssi = WiFi.RSSI(i), ch = WiFi.channel(i);
     wifi_auth_mode_t sec = (wifi_auth_mode_t)WiFi.encryptionType(i);
     bool found = false;
-
     for (int j = 0; j < wifiCount; j++) {
       if (wifiList[j].bssid == bssid) {
-        wifiList[j].ssid = ssid;
-        wifiList[j].rssi = rssi;
-        wifiList[j].channel = ch;
-        wifiList[j].security = sec;
-        wifiList[j].lastSeen = millis();
-        found = true;
-        break;
+        wifiList[j].ssid = ssid; wifiList[j].rssi = rssi; wifiList[j].channel = ch;
+        wifiList[j].security = sec; wifiList[j].lastSeen = millis();
+        found = true; break;
       }
     }
-    if (!found && wifiCount < MAX_WIFI_ENTRIES) {
-      wifiList[wifiCount] = {ssid, bssid, rssi, ch, sec, millis()};
-      wifiCount++;
-    }
+    if (!found && wifiCount < MAX_WIFI_ENTRIES) { wifiList[wifiCount] = {ssid, bssid, rssi, ch, sec, millis()}; wifiCount++; }
   }
   WiFi.scanDelete();
-
   for (int i = 0; i < wifiCount; i++) {
     if (millis() - wifiList[i].lastSeen > WIFI_ENTRY_TTL_MS) {
       for (int j = i; j < wifiCount - 1; j++) wifiList[j] = wifiList[j + 1];
-      wifiCount--;
-      i--;
+      wifiCount--; i--;
     }
   }
 }
@@ -1553,11 +1333,7 @@ void buildWifiList() {
 
 void buildWifiDetail() {
   startLines();
-  if (wifiSelectedIndex >= wifiCount) {
-    addLine("Not available", "", C_YELLOW, C_YELLOW);
-    finishLines();
-    return;
-  }
+  if (wifiSelectedIndex >= wifiCount) { addLine("Not available", "", C_YELLOW, C_YELLOW); finishLines(); return; }
   WifiEntry &w = wifiList[wifiSelectedIndex];
   addKV("SSID", w.ssid.length() ? w.ssid : "<hidden>", C_WHITE);
   addKV("BSSID", w.bssid, C_CYAN);
@@ -1572,117 +1348,74 @@ void buildWifiDetail() {
 
 void startWiFiScan() {
   if (wifiStarted) return;
-  if (apState == 1 || apState == 5) return;       // don't scan while a connection is being made
+  if (apState == 1 || apState == 5) return;
   if (!trackerOn && !apHold) {
-    WiFi.persistent(false);
-    WiFi.mode(WIFI_STA);
-    WiFi.setTxPower(WIFI_TX_POWER);
+    WiFi.persistent(false); WiFi.mode(WIFI_STA); WiFi.setTxPower(WIFI_TX_POWER);
     WiFi.disconnect(false, false);
   }
   int r = WiFi.scanNetworks(true, true);
   wifiStarted = (r == WIFI_SCAN_RUNNING || r >= 0);
   lastWiFiStart = millis();
-  if (r >= 0) {
-    mergeWifiResults(r);
-    wifiStarted = false;
-  }
+  if (r >= 0) { mergeWifiResults(r); wifiStarted = false; }
 }
 
-// ======================= CONNECT AP =======================
 void saveWifiCreds(const String &ssid, const String &pass) {
-  Preferences tp;
-  tp.begin("watchout", false);
-  tp.putString("wssid", ssid);
-  tp.putString("wpass", pass);
-  tp.end();
-  savedSsid = ssid;
-  savedPass = pass;
+  Preferences tp; tp.begin("watchout", false);
+  tp.putString("wssid", ssid); tp.putString("wpass", pass); tp.end();
+  savedSsid = ssid; savedPass = pass;
 }
 
 void forgetWifiCreds() {
-  Preferences tp;
-  tp.begin("watchout", false);
-  tp.remove("wssid");
-  tp.remove("wpass");
-  tp.end();
-  savedSsid = "";
-  savedPass = "";
+  Preferences tp; tp.begin("watchout", false);
+  tp.remove("wssid"); tp.remove("wpass"); tp.end();
+  savedSsid = ""; savedPass = "";
 }
 
-// Non-blocking: pollAP() does the real work
 void apConnect(const String &ssid, const String &pass) {
-  apTargetSsid = ssid;
-  apTryPass = pass;
-  apFailMsg = "";
-  apNetMsg = "";
-  apState = 5;
-  apHold = true;
-  apConnStart = millis();
-  apStage = 2;
-  pageSel = 0;
-  scrollPos = 0.0f;
-  scrollVel = 0.0f;
+  apTargetSsid = ssid; apTryPass = pass;
+  apFailMsg = ""; apNetMsg = "";
+  apState = 5; apHold = true;
+  apConnStart = millis(); apStage = 2;
+  pageSel = 0; scrollPos = 0.0f; scrollVel = 0.0f;
 }
 
 void apFail(const char *msg) {
-  apState = 3;
-  apFailMsg = msg;
-  apHold = false;
+  apState = 3; apFailMsg = msg; apHold = false;
   WiFi.disconnect(false, false);
-  ledFlash(255, 0, 0, 400);
-  lastDraw = 0;
+  ledFlash(255, 0, 0, 400); lastDraw = 0;
 }
 
 void apCancel() {
   WiFi.disconnect(false, false);
-  apState = 0;
-  apHold = false;
-  apStage = 0;
-  pageSel = apListSel;
-  scrollPos = (float)pageSel;
-  scrollVel = 0.0f;
+  apState = 0; apHold = false; apStage = 0;
+  pageSel = apListSel; scrollPos = (float)pageSel; scrollVel = 0.0f;
 }
 
 void apDisconnect(bool forget) {
   WiFi.disconnect(false, false);
-  apHold = false;
-  apState = 0;
-  apNetMsg = "";
+  apHold = false; apState = 0; apNetMsg = "";
   if (forget) forgetWifiCreds();
 }
 
 void pollAP() {
   if (apState != 1 && apState != 5) return;
   unsigned long now = millis();
-
-  if (apState == 5) {                              // wait for a running scan to end, then connect
+  if (apState == 5) {
     bool scanning = wifiStarted && WiFi.scanComplete() == WIFI_SCAN_RUNNING;
     if (scanning && now - apConnStart < 4000) return;
     if (wifiStarted) { WiFi.scanDelete(); wifiStarted = false; }
     WiFi.disconnect(false, false);
     wifiBeginTo(apTargetSsid, apTryPass);
-    apState = 1;
-    apConnStart = now;
-    return;
+    apState = 1; apConnStart = now; return;
   }
-
   wl_status_t st = WiFi.status();
   unsigned long el = now - apConnStart;
-  if (st == WL_CONNECTED) {
-    apState = 2;
-    saveWifiCreds(apTargetSsid, apTryPass);
-    ledFlash(0, 255, 0, 400);
-    lastDraw = 0;
-  } else if (el > 1500 && st == WL_NO_SSID_AVAIL) {
-    apFail("Network not found");
-  } else if (el > 1500 && st == WL_CONNECT_FAILED) {
-    apFail("Wrong password?");
-  } else if (el > 15000) {
-    apFail("Timed out");
-  }
+  if (st == WL_CONNECTED) { apState = 2; saveWifiCreds(apTargetSsid, apTryPass); ledFlash(0, 255, 0, 400); lastDraw = 0; }
+  else if (el > 1500 && st == WL_NO_SSID_AVAIL) apFail("Network not found");
+  else if (el > 1500 && st == WL_CONNECT_FAILED) apFail("Wrong password?");
+  else if (el > 15000) apFail("Timed out");
 }
 
-// 0 idle, 1 connecting, 2 connected, 3 failed
 int apView() {
   if (apState == 1 || apState == 5) return 1;
   if (WiFi.status() == WL_CONNECTED) return 2;
@@ -1692,47 +1425,31 @@ int apView() {
 
 void apTestInternet() {
   apNetMsg = "Testing...";
-  buildWifi();
-  uiDirty = false;
-  renderUIStatic();
-
-  WiFiClient client;
-  HTTPClient http;
+  buildWifi(); uiDirty = false; renderUIStatic();
+  WiFiClient client; HTTPClient http;
   unsigned long t0 = millis();
   if (http.begin(client, "http://connectivitycheck.gstatic.com/generate_204")) {
-    http.setConnectTimeout(4000);
-    http.setTimeout(4000);
-    int code = http.GET();
-    http.end();
+    http.setConnectTimeout(4000); http.setTimeout(4000);
+    int code = http.GET(); http.end();
     if (code == 204) apNetMsg = "Online " + String(millis() - t0) + " ms";
     else if (code > 0) apNetMsg = "Captive/blocked " + String(code);
     else apNetMsg = "No internet " + String(code);
-  } else {
-    apNetMsg = "HTTP init failed";
-  }
+  } else apNetMsg = "HTTP init failed";
 }
 
 void buildAPList() {
-  // one entry per SSID (strongest AP wins), hidden networks are skipped
   apIdxCount = 0;
   for (int i = 0; i < wifiCount; i++) {
     if (wifiList[i].ssid.length() == 0) continue;
     int dup = -1;
-    for (int k = 0; k < apIdxCount; k++) {
-      if (wifiList[apIdx[k]].ssid == wifiList[i].ssid) { dup = k; break; }
-    }
-    if (dup >= 0) {
-      if (wifiList[i].rssi > wifiList[apIdx[dup]].rssi) apIdx[dup] = i;
-    } else if (apIdxCount < MAX_WIFI_ENTRIES) {
-      apIdx[apIdxCount++] = i;
-    }
+    for (int k = 0; k < apIdxCount; k++) if (wifiList[apIdx[k]].ssid == wifiList[i].ssid) { dup = k; break; }
+    if (dup >= 0) { if (wifiList[i].rssi > wifiList[apIdx[dup]].rssi) apIdx[dup] = i; }
+    else if (apIdxCount < MAX_WIFI_ENTRIES) apIdx[apIdxCount++] = i;
   }
-
   bool linked = WiFi.status() == WL_CONNECTED;
   if (apState == 1 || apState == 5) addLine("Connecting...", "", C_YELLOW, C_YELLOW);
   else if (linked) addLine(WiFi.SSID(), "ONLINE", C_WHITE, C_GREEN);
   else addLine("Not connected", "", C_YELLOW, C_YELLOW);
-
   if (apIdxCount == 0) addLine(wifiStarted ? "Scanning..." : "No networks", "", C_MUTED, C_MUTED);
   for (int k = 0; k < apIdxCount; k++) {
     WifiEntry &w = wifiList[apIdx[k]];
@@ -1744,13 +1461,11 @@ void buildAPList() {
 void buildAPStatus() {
   apActRow[0] = apActRow[1] = apActRow[2] = -1;
   int v = apView();
-
   if (v == 1) {
     addLine("Connecting...", "", C_YELLOW, C_YELLOW);
     addKV("SSID", apTargetSsid, C_WHITE);
     addLine("Time", String((millis() - apConnStart) / 1000UL) + "s", C_MUTED, C_WHITE);
-    apActRow[0] = lineCount;
-    addLine("> Cancel", "", C_RED, C_RED);
+    apActRow[0] = lineCount; addLine("> Cancel", "", C_RED, C_RED);
   } else if (v == 2) {
     addLine("Connected", "", C_GREEN, C_GREEN);
     addKV("SSID", WiFi.SSID(), C_WHITE);
@@ -1765,22 +1480,15 @@ void buildAPStatus() {
       bool ok = apNetMsg.startsWith("Online");
       addWrapped(apNetMsg, ok ? C_GREEN : (apNetMsg == "Testing..." ? C_YELLOW : C_RED));
     }
-    apActRow[0] = lineCount;
-    addLine("> Test internet", "", C_CYAN, C_CYAN);
-    apActRow[1] = lineCount;
-    addLine("> Disconnect", "", C_YELLOW, C_YELLOW);
-    if (savedSsid.length()) {
-      apActRow[2] = lineCount;
-      addLine("> Forget saved", "", C_RED, C_RED);
-    }
+    apActRow[0] = lineCount; addLine("> Test internet", "", C_CYAN, C_CYAN);
+    apActRow[1] = lineCount; addLine("> Disconnect", "", C_YELLOW, C_YELLOW);
+    if (savedSsid.length()) { apActRow[2] = lineCount; addLine("> Forget saved", "", C_RED, C_RED); }
   } else if (v == 3) {
     addLine("Failed", "", C_RED, C_RED);
     addKV("SSID", apTargetSsid, C_WHITE);
     addWrapped(apFailMsg, C_YELLOW);
-    apActRow[0] = lineCount;
-    addLine("> Retry", "", C_CYAN, C_CYAN);
-    apActRow[1] = lineCount;
-    addLine("> New password", "", C_CYAN, C_CYAN);
+    apActRow[0] = lineCount; addLine("> Retry", "", C_CYAN, C_CYAN);
+    apActRow[1] = lineCount; addLine("> New password", "", C_CYAN, C_CYAN);
   } else {
     addLine("Not connected", "", C_YELLOW, C_YELLOW);
     addWrapped("Pick a network", C_MUTED);
@@ -1788,166 +1496,189 @@ void buildAPStatus() {
   }
 }
 
-void buildWifi() {
-  if (kbWifi()) { uiDirty = true; return; }          // password keyboard draws itself
-
-  if (subView == 1) {
-    if (wifiDetailView) buildWifiDetail();
-    else buildWifiList();
-    return;
+// ===== DEAUTH — buildDeauth =====
+void buildDeauth() {
+  startLines();
+  if (deauthIsAttacking()) {
+    addLine("ATTACKING", String(deauthSentCount()), C_RED, C_RED);
+    int i = deauthSelectedIndex();
+    if (i < deauthTargetCount()) {
+      addKV("BSSID",  deauthTargetBssidStr(i),  C_CYAN);
+      addKV("Client", deauthTargetClientStr(i), C_WHITE);
+      addKV("Ch",     String(deauthTargetChannel(i)), C_WHITE);
+    }
+    addKV("Mode",   deauthIsBroadcast() ? "Broadcast" : "Targeted", C_YELLOW);
+    addKV("Reason", deauthReasonName(deauthReasonIndex()), C_MUTED);
+    addLine("> Change reason", "", C_CYAN, C_CYAN);
+    addLine("> Stop attack",   "", C_RED,  C_RED);
+  } else if (deauthIsScanning()) {
+    addLine("Scanning...", String(deauthTargetCount()), C_YELLOW, C_YELLOW);
+    int n = deauthTargetCount();
+    for (int i = 0; i < n && i < 12; i++) {
+      String label = deauthTargetBssidStr(i);
+      label = label.substring(label.length() - 8);
+      addLine(label, String(deauthTargetRssi(i)), C_WHITE, deauthRssiColor(deauthTargetRssi(i)));
+    }
+    addLine("> Start attack", "", C_GREEN, C_GREEN);
+    addLine("> Rescan",       "", C_CYAN,  C_CYAN);
+    addLine("> Stop scan",    "", C_RED,   C_RED);
+  } else {
+    addLine("Deauth", "READY", C_WHITE, C_MUTED);
+    addWrapped("LAB USE ONLY", C_RED);
+    addLine("> Scan targets", "", C_CYAN, C_CYAN);
+    addKV("Mode", deauthIsBroadcast() ? "Broadcast" : "Targeted", C_YELLOW);
+    addLine("> Toggle mode", "", C_YELLOW, C_YELLOW);
+    addKV("Reason", deauthReasonName(deauthReasonIndex()), C_MUTED);
+    addLine("> Change reason", "", C_CYAN, C_CYAN);
   }
+  finishLines();
+}
+// ==================================
 
+void buildWifi() {
+  if (kbWifi()) { uiDirty = true; return; }
+  if (subView == 1) { if (wifiDetailView) buildWifiDetail(); else buildWifiList(); return; }
   startLines();
   if (subView == 2) {
-    if (apStage == 2) buildAPStatus();
-    else buildAPList();
+    if (apStage == 2) buildAPStatus(); else buildAPList();
   } else if (subView == 3) {
-    if (!radarOn) {                                   // radar is drawn by renderRadar()
+    if (!radarOn) {
       addLine("Tracker is ON", "", C_RED, C_RED);
       addWrapped("Stop it in GPS", C_MUTED);
       addWrapped("to use the radar", C_MUTED);
     }
+  // ===== DEAUTH =====
+  } else if (subView == 4) {
+    buildDeauth();
+  // ==================
+  } else if (subView == 5) {
+    buildEvilPortal();
+  } else if (subView == 6) {
+    buildSniffer();
+  } else if (subView == 7) {
+    buildChannelAnalyzer();
+  } else if (subView == 8) {
+    buildJamDetect();
+  } else if (subView == 9) {
+    buildBeaconSpam();
   } else {
     bool linked = WiFi.status() == WL_CONNECTED;
     String st = (apState == 1 || apState == 5) ? "..." : (linked ? "ONLINE" : "");
     addLine("Wi-Fi Scan", "", C_WHITE, C_WHITE);
     addLine("Connect AP", st, C_WHITE, linked ? C_GREEN : C_YELLOW);
     addLine("Radar", "", C_WHITE, C_WHITE);
+    // ===== DEAUTH =====
+    addLine("Deauth", deauthIsAttacking() ? "ATK" : "", C_WHITE,
+            deauthIsAttacking() ? C_RED : C_WHITE);
+    // ==================
+    addLine("Evil Portal", evilPortalIsRunning() ? "ON" : "",
+            C_WHITE, evilPortalIsRunning() ? C_RED : C_WHITE);
+    addLine("Sniffer", snifferIsRunning() ? "ON" : "",
+            C_WHITE, snifferIsRunning() ? C_YELLOW : C_WHITE);
+    addLine("Ch Analyzer", channelAnalyzerIsRunning() ? "ON" : "",
+            C_WHITE, channelAnalyzerIsRunning() ? C_CYAN : C_WHITE);
+    addLine("Jam Detect", jamDetectIsJamming() ? "!" : "",
+            C_WHITE, jamDetectIsJamming() ? C_RED : C_WHITE);
+    addLine("Beacon Spam", beaconSpamIsRunning() ? "ON" : "",
+            C_WHITE, beaconSpamIsRunning() ? C_RED : C_WHITE);
   }
   finishLines();
 }
-
 void pollWiFi() {
   if (page != WIFI_PAGE) return;
   bool scanView = (subView == 1 && !wifiDetailView) || (subView == 2 && apStage == 0);
   if (!scanView) return;
   if (wifiStarted) {
     int r = WiFi.scanComplete();
-    if (r >= 0) {
-      mergeWifiResults(r);
-      wifiStarted = false;
-      buildWifi();
-    } else if (r == WIFI_SCAN_FAILED) {
-      wifiStarted = false;
-    }
+    if (r >= 0) { mergeWifiResults(r); wifiStarted = false; buildWifi(); }
+    else if (r == WIFI_SCAN_FAILED) wifiStarted = false;
     return;
   }
   if (millis() - lastWiFiStart > WIFI_RESCAN_MS) startWiFiScan();
 }
 
-// ---- Wi-Fi page navigation ----
 void wifiKbBack() {
-  apStage = 0;
-  pageSel = apListSel;
-  scrollPos = (float)pageSel;
-  scrollVel = 0.0f;
-  buildWifi();
+  apStage = 0; pageSel = apListSel;
+  scrollPos = (float)pageSel; scrollVel = 0.0f; buildWifi();
 }
 
 void apConnectFromKb() {
-  if (apPass.length() == 0) {
-    chatStatus = "Empty";
-    chatStatusAt = millis();
-    return;
-  }
+  if (apPass.length() == 0) { chatStatus = "Empty"; chatStatusAt = millis(); return; }
   apConnect(apTargetSsid, apPass);
 }
 
 void apListClick() {
-  if (pageSel == 0) {                               // status line
-    apListSel = pageSel;
-    apStage = 2;
-    pageSel = 0;
-    scrollPos = 0.0f;
-    scrollVel = 0.0f;
-    return;
+  if (pageSel == 0) {
+    apListSel = pageSel; apStage = 2;
+    pageSel = 0; scrollPos = 0.0f; scrollVel = 0.0f; return;
   }
-  int k = pageSel - 1 - (apIdxCount == 0 ? 1 : 0);  // first row is the status, then (maybe) a "Scanning" row
+  int k = pageSel - 1 - (apIdxCount == 0 ? 1 : 0);
   if (apIdxCount > 0 && k >= 0 && k < apIdxCount) {
     int wi = apIdx[k];
     if (wi >= wifiCount) return;
-    apListSel = pageSel;
-    apTargetSsid = wifiList[wi].ssid;
+    apListSel = pageSel; apTargetSsid = wifiList[wi].ssid;
     bool open = (wifiList[wi].security == WIFI_AUTH_OPEN);
-    if (open) {
-      apConnect(apTargetSsid, "");
-    } else if (savedSsid.length() && savedSsid == apTargetSsid) {
-      apConnect(apTargetSsid, savedPass);           // known network: use the saved password
-    } else {
-      apPass = "";
-      apShowPass = false;
-      apStage = 1;
-      pageSel = 0;
-      scrollPos = 0.0f;
-      scrollVel = 0.0f;
+    if (open) apConnect(apTargetSsid, "");
+    else if (savedSsid.length() && savedSsid == apTargetSsid) apConnect(apTargetSsid, savedPass);
+    else {
+      apPass = ""; apShowPass = false; apStage = 1;
+      pageSel = 0; scrollPos = 0.0f; scrollVel = 0.0f;
       kbOpen();
     }
-  } else {
-    startWiFiScan();                                // "> Rescan"
-  }
+  } else startWiFiScan();
 }
 
 void apStatusClick() {
   int act = -1;
   for (int j = 0; j < 3; j++) if (apActRow[j] == pageSel) act = j;
   if (act < 0) return;
-
   int v = apView();
-  if (v == 1) {
-    if (act == 0) apCancel();
-  } else if (v == 2) {
-    if (act == 0) {
-      apTestInternet();
-    } else if (act == 1 || act == 2) {
-      apDisconnect(act == 2);
-      apStage = 0;
-      pageSel = apListSel;
-      scrollPos = (float)pageSel;
-      scrollVel = 0.0f;
+  if (v == 1) { if (act == 0) apCancel(); }
+  else if (v == 2) {
+    if (act == 0) apTestInternet();
+    else if (act == 1 || act == 2) {
+      apDisconnect(act == 2); apStage = 0;
+      pageSel = apListSel; scrollPos = (float)pageSel; scrollVel = 0.0f;
     }
   } else if (v == 3) {
-    if (act == 0) {
-      apConnect(apTargetSsid, apTryPass);
-    } else if (act == 1) {
-      apPass = "";
-      apShowPass = false;
-      apStage = 1;
-      pageSel = 0;
-      scrollPos = 0.0f;
-      scrollVel = 0.0f;
-      kbOpen();
+    if (act == 0) apConnect(apTargetSsid, apTryPass);
+    else if (act == 1) {
+      apPass = ""; apShowPass = false; apStage = 1;
+      pageSel = 0; scrollPos = 0.0f; scrollVel = 0.0f; kbOpen();
     }
   }
 }
 
 void wifiEnterView(int v) {
-  subView = v;
-  pageSel = 0;
-  scrollPos = 0.0f;
-  scrollVel = 0.0f;
-  wifiDetailView = false;
-  apStage = 0;
+  subView = v; pageSel = 0;
+  scrollPos = 0.0f; scrollVel = 0.0f;
+  wifiDetailView = false; apStage = 0;
   if (v == 1 || v == 2) startWiFiScan();
   else if (v == 3) radarStart();
+  // ===== DEAUTH =====
+  else if (v == 4) { deauthClearTargets(); deauthStartScan(); }
+  // ==================
+  else if (v == 5) { evilPortalStart("Free Wi-Fi"); }
+  else if (v == 6) { snifferStart(); }
+  else if (v == 7) { channelAnalyzerStart(); }
+  else if (v == 8) { jamDetectStart(); }
+  else if (v == 9) { /* Beacon spam starts on click, not on view entry */ }
 }
 
 void wifiClick() {
   if (subView == 0) {
-    if (pageSel < 3) {
+    // ===== NEW WIFI MODES: allow 9 menu rows =====
+    if (pageSel < 9) {
+    // ============================================
       subParentSel = pageSel;
       wifiEnterView(pageSel + 1);
     }
   } else if (subView == 1) {
     if (!wifiDetailView) {
       if (wifiCount > 0 && pageSel < wifiCount) {
-        wifiSelectedIndex = pageSel;
-        wifiDetailView = true;
-        pageSel = 0;
-        scrollPos = 0.0f;
-        scrollVel = 0.0f;
-      } else {
-        startWiFiScan();
-      }
+        wifiSelectedIndex = pageSel; wifiDetailView = true;
+        pageSel = 0; scrollPos = 0.0f; scrollVel = 0.0f;
+      } else startWiFiScan();
     }
   } else if (subView == 2) {
     if (apStage == 0) apListClick();
@@ -1955,62 +1686,120 @@ void wifiClick() {
     else apStatusClick();
   } else if (subView == 3) {
     if (radarOn) radarClear();
+  // ===== DEAUTH =====
+  } else if (subView == 4) {
+    if (deauthIsAttacking()) {
+      int stopRow = lineCount - 1, reasonRow = lineCount - 2;
+      if (pageSel == reasonRow)      deauthNextReason();
+      else if (pageSel == stopRow) { deauthStopAttack(); deauthStartScan(); }
+    } else if (deauthIsScanning()) {
+      int n = deauthTargetCount();
+      if (pageSel < n) { deauthSelect(pageSel); deauthStartAttack(deauthReasonIndex()); }
+      else if (pageSel == n)       deauthStartAttack(deauthReasonIndex());
+      else if (pageSel == n + 1) { deauthClearTargets(); deauthStartScan(); }
+      else if (pageSel == n + 2)   deauthStopScan();
+    } else {
+      if (pageSel == 0)                  deauthStartScan();
+      else if (pageSel == lineCount - 3) deauthSetBroadcast(!deauthIsBroadcast());
+      else if (pageSel == lineCount - 2) deauthNextReason();
+    }
+  // ==================
+  } else if (subView == 5) {
+    if (evilPortalIsRunning()) {
+      if (pageSel == lineCount - 1) evilPortalStop();
+    } else {
+      if (pageSel == 0) evilPortalStart("Free Wi-Fi");
+    }
+  } else if (subView == 6) {
+    if (snifferIsRunning()) {
+      if (pageSel == lineCount - 1) snifferStop();
+    } else {
+      if (pageSel == 0) snifferStart();
+    }
+  } else if (subView == 7) {
+    if (channelAnalyzerIsRunning()) {
+      if (pageSel == lineCount - 1) channelAnalyzerStop();
+    } else {
+      if (pageSel == 0) channelAnalyzerStart();
+    }
+  } else if (subView == 8) {
+    if (jamDetectIsRunning()) {
+      if (pageSel == lineCount - 1) jamDetectStop();
+    } else {
+      if (pageSel == 0) jamDetectStart();
+    }
+  } else if (subView == 9) {
+    if (beaconSpamIsRunning()) {
+      if (pageSel == lineCount - 1) beaconSpamStop();
+    } else {
+      if (pageSel == 0)      beaconSpamStart(50);
+      else if (pageSel == 1) beaconSpamStart(100);
+      else if (pageSel == 2) {
+        uint8_t ch = beaconSpamChannel();
+        ch = (ch == 1) ? 6 : (ch == 6 ? 11 : 1);
+        beaconSpamSetChannel(ch);
+      }
+    }
   }
   buildWifi();
 }
 
 void wifiBack() {
-  if (subView == 1 && wifiDetailView) {
-    wifiDetailView = false;
-    pageSel = wifiSelectedIndex;
-    scrollPos = (float)pageSel;
-    scrollVel = 0.0f;
-    buildWifi();
-    return;
+  // ===== DEAUTH =====
+  if (subView == 4) {
+    deauthStopAttack();
+    deauthStopScan();
+  }
+  // ==================
+  if (subView == 5) evilPortalStop();
+  if (subView == 6) snifferStop();
+  if (subView == 7) channelAnalyzerStop();
+  if (subView == 8) jamDetectStop();
+  if (subView == 9) beaconSpamStop();  if (subView == 1 && wifiDetailView) {
+    wifiDetailView = false; pageSel = wifiSelectedIndex;
+    scrollPos = (float)pageSel; scrollVel = 0.0f; buildWifi(); return;
   }
   if (subView == 2 && apStage == 1) { wifiKbBack(); return; }
   if (subView == 2 && apStage == 2) {
-    apStage = 0;
-    pageSel = apListSel;
-    scrollPos = (float)pageSel;
-    scrollVel = 0.0f;
-    buildWifi();
-    return;
+    apStage = 0; pageSel = apListSel;
+    scrollPos = (float)pageSel; scrollVel = 0.0f; buildWifi(); return;
   }
   if (subView == 3) radarStop();
-  subView = 0;
-  wifiDetailView = false;
-  apStage = 0;
+  subView = 0; wifiDetailView = false; apStage = 0;
   pageSel = subParentSel;
-  scrollPos = (float)pageSel;
-  scrollVel = 0.0f;
+  scrollPos = (float)pageSel; scrollVel = 0.0f;
   buildWifi();
 }
 
-// Long press on the joystick button inside the Wi-Fi password keyboard = back
 bool wifiLongClick() {
-  if (kbWifi()) {
-    wifiKbBack();
+  if (kbWifi()) { wifiKbBack(); return true; }
+  // ===== DEAUTH =====
+  if (subView == 4) {
+    if (deauthIsAttacking())      deauthStopAttack();
+    else if (deauthIsScanning())  deauthStopScan();
+    else { wifiBack(); return true; }
+    buildWifi();
     return true;
   }
+  // ==================
+  if (subView == 5) { evilPortalStop();     buildWifi(); return true; }
+  if (subView == 6) { snifferStop();        buildWifi(); return true; }
+  if (subView == 7) { channelAnalyzerStop();buildWifi(); return true; }
+  if (subView == 8) { jamDetectStop();      buildWifi(); return true; }
+  if (subView == 9) { beaconSpamStop();     buildWifi(); return true; }
   return false;
 }
-
 // ======================= BLE (NimBLE) =======================
 // Bluetooth sub views:
 //   0 menu | 1 scan | 2 Media Cmd
 // Requires NimBLE-Arduino 2.x (Library Manager: "NimBLE-Arduino" by h2zero).
 //
 // Media Cmd = BLE HID "Consumer Control" remote (play/pause, volume, next/prev, mute, stop,
-// camera shutter). What changed compared with v2.2:
-//   * action rows are tracked dynamically (bleRowAct[]) - the old hard-coded row numbers
-//     pointed at the wrong lines because the hint/status text wraps over a variable number of rows
-//   * HID report is now 1 byte (report ID lives in the Report Reference descriptor, not in the payload)
-//   * bonding / encrypted characteristics + Device Information (PnP ID) service, so Android, iOS and
-//     Windows actually accept the device as a HID remote
-//   * advertising now carries the HID service UUID + appearance (the old clearData() removed them)
-//   * non-blocking key release (no delay() in the UI loop), subscribe-aware link status,
-//     disconnect on stop, Stop / Unpair rows, auto re-advertise after disconnect
+// camera shutter). This implementation adds:
+//   * dynamically tracked action rows
+//   * a 1-byte consumer report payload
+//   * bonded HID service, report map, and Device Information service
+//   * non-blocking key release and subscribe-aware link status
 
 NimBLEAdvertising *bleAdv = nullptr;
 bool bleNimReady = false;
@@ -2022,26 +1811,24 @@ NimBLEService *bleHidSvc = nullptr;
 NimBLECharacteristic *bleMediaReport = nullptr;
 NimBLECharacteristic *bleKbReport = nullptr;
 bool bleHidOn = false;
-volatile bool bleHidConnected = false;       // a phone / PC is connected
-volatile bool bleHidReady = false;           // ...and it subscribed to the report (keys will really arrive)
+volatile bool bleHidConnected = false;
+volatile bool bleHidReady = false;
 volatile uint16_t bleConnHandle = 0xFFFF;
 String bleHidMsg = "";
-bool bleKeyPending = false;                  // a key is held, release is sent from pollBle()
+bool bleKeyPending = false;
 unsigned long bleKeyReleaseAt = 0;
 int bleFirstKeyRow = -1;
 
 const char *BLE_MENU_ITEMS[] = {"BLE Scan", "Media Cmd"};
 const int BLE_MENU_COUNT = 2;
 
-// Action codes for the Media Cmd rows
 #define BLE_ACT_NONE    0
 #define BLE_ACT_STOP    1
 #define BLE_ACT_START   2
 #define BLE_ACT_UNPAIR  3
-#define BLE_ACT_KEY     0x100                // BLE_ACT_KEY | consumer-control bit
+#define BLE_ACT_KEY     0x100
 int bleRowAct[MAX_LINES];
 
-// Consumer control bits (match HID_REPORT_MAP below)
 #define HID_VOL_UP     0x01
 #define HID_VOL_DOWN   0x02
 #define HID_MUTE       0x04
@@ -2054,8 +1841,8 @@ int bleRowAct[MAX_LINES];
 bool bleEnsureInit() {
   if (bleNimReady && bleAdv) return true;
   NimBLEDevice::init("WatchOut Remote");
-  NimBLEDevice::setSecurityAuth(true, false, true);                 // bonding, no MITM, secure connections
-  NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);        // "just works" pairing
+  NimBLEDevice::setSecurityAuth(true, false, true);
+  NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
   bleAdv = NimBLEDevice::getAdvertising();
   if (!bleAdv) return false;
   bleAdv->setMinInterval(160);
@@ -2083,12 +1870,11 @@ static BleServerCb bleSrvCb;
 
 class BleReportCb : public NimBLECharacteristicCallbacks {
   void onSubscribe(NimBLECharacteristic *, NimBLEConnInfo &, uint16_t subValue) override {
-    bleHidReady = (subValue & 1) != 0;              // bit0 = notifications enabled
+    bleHidReady = (subValue & 1) != 0;
   }
 };
 static BleReportCb bleRepCb;
 
-// Stop BLE HID: stop advertising and drop the connection
 void bleStopTx() {
   bleHidOn = false;
   bleKeyPending = false;
@@ -2103,75 +1889,33 @@ void bleStopAll() {
   bleStopTx();
 }
 
-// ---------------- Media Cmd (BLE HID remote) ----------------
-// Consumer control report (ID 1) and keyboard report (ID 2):
-//   bit0 Vol+  bit1 Vol-  bit2 Mute  bit3 Play/Pause  bit4 Next  bit5 Prev  bit6 Stop  bit7 Eject
 static const uint8_t HID_REPORT_MAP[] = {
-  0x05, 0x0C,       // Usage Page (Consumer)
-  0x09, 0x01,       // Usage (Consumer Control)
-  0xA1, 0x01,       // Collection (Application)
-  0x85, 0x01,       //   Report ID 1
-  0x15, 0x00,       //   Logical Min 0
-  0x25, 0x01,       //   Logical Max 1
-  0x75, 0x01,       //   Report Size 1
-  0x95, 0x08,       //   Report Count 8
-  0x09, 0xE9,       //   Volume Up
-  0x09, 0xEA,       //   Volume Down
-  0x09, 0xE2,       //   Mute
-  0x09, 0xCD,       //   Play/Pause
-  0x09, 0xB5,       //   Scan Next
-  0x09, 0xB6,       //   Scan Previous
-  0x09, 0xB7,       //   Stop
-  0x09, 0xB8,       //   Eject
-  0x81, 0x02,       //   Input (Data, Variable, Absolute)
-  0xC0,             // End Consumer Control collection
-
-  0x05, 0x01,       // Usage Page (Generic Desktop)
-  0x09, 0x06,       // Usage (Keyboard)
-  0xA1, 0x01,       // Collection (Application)
-  0x85, 0x02,       //   Report ID 2
-  0x05, 0x07,       //   Usage Page (Keyboard)
-  0x19, 0xE0,       //   Usage Minimum (Left Control)
-  0x29, 0xE7,       //   Usage Maximum (Right GUI)
-  0x15, 0x00,       //   Logical Minimum (0)
-  0x25, 0x01,       //   Logical Maximum (1)
-  0x75, 0x01,       //   Report Size (1)
-  0x95, 0x08,       //   Report Count (8)
-  0x81, 0x02,       //   Input (Data, Variable, Absolute): modifiers
-  0x95, 0x01,       //   Report Count (1)
-  0x75, 0x08,       //   Report Size (8)
-  0x81, 0x01,       //   Input (Constant): reserved byte
-  0x95, 0x05,       //   Report Count (5)
-  0x75, 0x01,       //   Report Size (1)
-  0x05, 0x08,       //   Usage Page (LEDs)
-  0x19, 0x01,       //   Usage Minimum (Num Lock)
-  0x29, 0x05,       //   Usage Maximum (Kana)
-  0x91, 0x02,       //   Output (Data, Variable, Absolute): LEDs
-  0x95, 0x01,       //   Report Count (1)
-  0x75, 0x03,       //   Report Size (3)
-  0x91, 0x01,       //   Output (Constant): padding
-  0x95, 0x06,       //   Report Count (6)
-  0x75, 0x08,       //   Report Size (8)
-  0x15, 0x00,       //   Logical Minimum (0)
-  0x25, 0x65,       //   Logical Maximum (101)
-  0x05, 0x07,       //   Usage Page (Keyboard)
-  0x19, 0x00,       //   Usage Minimum (Reserved)
-  0x29, 0x65,       //   Usage Maximum (Keyboard Application)
-  0x81, 0x00,       //   Input (Data, Array)
-  0xC0              // End Keyboard collection
+  0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x01,
+  0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08,
+  0x09, 0xE9, 0x09, 0xEA, 0x09, 0xE2, 0x09, 0xCD,
+  0x09, 0xB5, 0x09, 0xB6, 0x09, 0xB7, 0x09, 0xB8,
+  0x81, 0x02, 0xC0,
+  0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x02,
+  0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00,
+  0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+  0x95, 0x01, 0x75, 0x08, 0x81, 0x01,
+  0x95, 0x05, 0x75, 0x01, 0x05, 0x08,
+  0x19, 0x01, 0x29, 0x05, 0x91, 0x02,
+  0x95, 0x01, 0x75, 0x03, 0x91, 0x01,
+  0x95, 0x06, 0x75, 0x08, 0x15, 0x00,
+  0x25, 0x65, 0x05, 0x07, 0x19, 0x00,
+  0x29, 0x65, 0x81, 0x00, 0xC0
 };
 
-// Sends one 1-byte HID report (report ID is added by the stack through the Report Reference descriptor)
 bool bleMediaSend(uint8_t bits) {
   if (!bleMediaReport || !bleHidConnected) return false;
   bleMediaReport->setValue(&bits, 1);
   return bleMediaReport->notify();
 }
 
-// Press now, release is sent ~60 ms later by pollBle() (no blocking delay)
 void bleMediaKey(uint8_t bit, const char *name) {
   if (!bleHidConnected) { bleHidMsg = "Not connected"; return; }
-  if (bleKeyPending) { bleMediaSend(0); bleKeyPending = false; }   // release the previous key first
+  if (bleKeyPending) { bleMediaSend(0); bleKeyPending = false; }
   if (bleMediaSend(bit)) {
     bleKeyPending = true;
     bleKeyReleaseAt = millis() + 60;
@@ -2190,60 +1934,65 @@ void bleMediaStart() {
     bleServer->setCallbacks(&bleSrvCb);
   }
   if (!bleMediaReport) {
-    // --- HID service ---
     bleHidSvc = bleServer->createService("1812");
-    NimBLECharacteristic *proto = bleHidSvc->createCharacteristic("2A4E", NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE_NR);
-    uint8_t z = 1;                                                // 1 = report protocol
-    proto->setValue(&z, 1);
-    NimBLECharacteristic *info = bleHidSvc->createCharacteristic("2A4A", NIMBLE_PROPERTY::READ);
-    uint8_t hi[4] = {0x11, 0x01, 0x00, 0x02};                     // HID v1.11, country 0, flags: normally connectable
-    info->setValue(hi, 4);
-    bleHidSvc->createCharacteristic("2A4C", NIMBLE_PROPERTY::WRITE_NR);   // control point
-    NimBLECharacteristic *rmap = bleHidSvc->createCharacteristic("2A4B", NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::READ_ENC);
+
+    NimBLECharacteristic *proto = bleHidSvc->createCharacteristic("2A4E",
+        NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE_NR);
+    uint8_t protocol = 1;
+    proto->setValue(&protocol, 1);
+
+    NimBLECharacteristic *info = bleHidSvc->createCharacteristic("2A4A",
+        NIMBLE_PROPERTY::READ);
+    uint8_t hidInfo[4] = {0x11, 0x01, 0x00, 0x02};
+    info->setValue(hidInfo, 4);
+
+    bleHidSvc->createCharacteristic("2A4C", NIMBLE_PROPERTY::WRITE_NR);
+
+    NimBLECharacteristic *rmap = bleHidSvc->createCharacteristic("2A4B",
+        NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::READ_ENC);
     rmap->setValue(HID_REPORT_MAP, sizeof(HID_REPORT_MAP));
+
     bleMediaReport = bleHidSvc->createCharacteristic("2A4D",
         NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::READ_ENC | NIMBLE_PROPERTY::NOTIFY);
     uint8_t zero = 0;
     bleMediaReport->setValue(&zero, 1);
     bleMediaReport->setCallbacks(&bleRepCb);
-    uint8_t rr[2] = {1, 0x01};                                    // report ID 1, type 1 = input
+    uint8_t rr[2] = {1, 0x01};
     NimBLEDescriptor *rd = bleMediaReport->createDescriptor("2908", NIMBLE_PROPERTY::READ);
     rd->setValue(rr, 2);
+
     bleKbReport = bleHidSvc->createCharacteristic("2A4D",
         NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::READ_ENC | NIMBLE_PROPERTY::NOTIFY);
     uint8_t kbZero[8] = {};
     bleKbReport->setValue(kbZero, sizeof(kbZero));
     bleKbReport->setCallbacks(&bleRepCb);
-    uint8_t kbRef[2] = {2, 0x01};                                // report ID 2, type 1 = input
+    uint8_t kbRef[2] = {2, 0x01};
     NimBLEDescriptor *kbRd = bleKbReport->createDescriptor("2908", NIMBLE_PROPERTY::READ);
     kbRd->setValue(kbRef, sizeof(kbRef));
-    // --- Device Information (PnP ID is required by several hosts) ---
+
     NimBLEService *dis = bleServer->createService("180A");
     NimBLECharacteristic *man = dis->createCharacteristic("2A29", NIMBLE_PROPERTY::READ);
     man->setValue("WatchOut");
     NimBLECharacteristic *pnp = dis->createCharacteristic("2A50", NIMBLE_PROPERTY::READ);
-    uint8_t pid[7] = {0x02, 0xE5, 0x02, 0xA1, 0x11, 0x10, 0x02};  // USB vendor source, VID 0x02E5, PID 0x11A1, v2.10
+    uint8_t pid[7] = {0x02, 0xE5, 0x02, 0xA1, 0x11, 0x10, 0x02};
     pnp->setValue(pid, 7);
 
-    // --- Battery ---
     NimBLEService *bat = bleServer->createService("180F");
-    NimBLECharacteristic *bl = bat->createCharacteristic("2A19", NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
+    NimBLECharacteristic *bl = bat->createCharacteristic("2A19",
+        NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
     uint8_t bv = 100;
     bl->setValue(&bv, 1);
-    // NimBLE 2.x: services are started automatically when the server/advertising starts
   }
 
   bleAdvStopNow();
   bleAdv->clearData();
   bleAdv->setName("WatchOut Remote");
-  bleAdv->addServiceUUID(bleHidSvc->getUUID());     // phones filter HID devices by this UUID
-  bleAdv->setAppearance(0x03C0);                    // generic HID
-  bool ok = bleAdv->start();
-  bleHidOn = ok;
-  bleHidMsg = ok ? "Pair WatchOut Remote" : "Advertise failed";
+  bleAdv->addServiceUUID(bleHidSvc->getUUID());
+  bleAdv->setAppearance(0x03C0);
+  bleHidOn = bleAdv->start();
+  bleHidMsg = bleHidOn ? "Pair WatchOut Remote" : "Advertise failed";
 }
 
-// ---------------- BLE scan (NimBLE) ----------------
 void startBLEScan() {
   if (!bleEnsureInit()) {
     startLines();
@@ -2256,7 +2005,7 @@ void startBLEScan() {
   scan->setActiveScan(true);
   scan->setInterval(100);
   scan->setWindow(80);
-  NimBLEScanResults res = scan->getResults(2000, false);          // blocking 2 s scan
+  NimBLEScanResults res = scan->getResults(2000, false);
   int n = res.getCount();
   for (int i = 0; i < n; i++) {
     const NimBLEAdvertisedDevice *d = res.getDevice((uint32_t)i);
@@ -2283,7 +2032,6 @@ void startBLEScan() {
   scan->clearResults();
   bleScanBusy = false;
   bleStarted = false;
-
   for (int i = 0; i < bleCount; i++) {
     if (millis() - bleList[i].lastSeen > BLE_ENTRY_TTL_MS) {
       for (int j = i; j < bleCount - 1; j++) bleList[j] = bleList[j + 1];
@@ -2338,7 +2086,6 @@ String bleSysStatus() {
   return "READY";
 }
 
-// Adds one Media Cmd row and remembers what a click on it does
 static void bleAddActRow(int act, const char *label, uint16_t col, const char *right = "") {
   if (lineCount >= MAX_LINES) return;
   bleRowAct[lineCount] = act;
@@ -2350,30 +2097,29 @@ void buildBle() {
   startLines();
   for (int i = 0; i < MAX_LINES; i++) bleRowAct[i] = BLE_ACT_NONE;
   bleFirstKeyRow = -1;
-
   switch (subView) {
     case 1:
       if (bleDetailView) buildBleDetail();
       else buildBleList();
-      return;                                     // these builders call finishLines() themselves
+      return;
     case 2: {
       const char *st = !bleHidOn ? "OFF" : (bleHidReady ? "LINK" : (bleHidConnected ? "PAIR" : "ADV"));
       uint16_t sc = bleHidReady ? C_GREEN : (bleHidOn ? C_YELLOW : C_RED);
-      bleRowAct[lineCount] = bleHidOn ? BLE_ACT_STOP : BLE_ACT_START;   // click on the status row toggles
+      bleRowAct[lineCount] = bleHidOn ? BLE_ACT_STOP : BLE_ACT_START;
       addLine("HID", st, C_WHITE, sc);
       if (bleHidOn) {
         if (!bleHidConnected) addWrapped("Pair 'WatchOut Remote' in BT settings", C_MUTED);
         if (bleHidMsg.length()) addWrapped(bleHidMsg, C_CYAN);
         bleAddActRow(BLE_ACT_KEY | HID_PLAY_PAUSE, "Play / Pause", C_WHITE);
-        bleAddActRow(BLE_ACT_KEY | HID_VOL_UP,     "Volume +",     C_WHITE);
-        bleAddActRow(BLE_ACT_KEY | HID_VOL_DOWN,   "Volume -",     C_WHITE);
-        bleAddActRow(BLE_ACT_KEY | HID_NEXT,       "Next Track",   C_WHITE);
-        bleAddActRow(BLE_ACT_KEY | HID_PREV,       "Prev Track",   C_WHITE);
-        bleAddActRow(BLE_ACT_KEY | HID_MUTE,       "Mute",         C_WHITE);
-        bleAddActRow(BLE_ACT_KEY | HID_STOP,       "Stop Media",   C_WHITE);
-        bleAddActRow(BLE_ACT_KEY | HID_VOL_UP,     "Camera Shutter", C_WHITE);
-        bleAddActRow(BLE_ACT_UNPAIR,               "> Unpair all", C_YELLOW);
-        bleAddActRow(BLE_ACT_STOP,                 "> Stop",       C_RED);
+        bleAddActRow(BLE_ACT_KEY | HID_VOL_UP, "Volume +", C_WHITE);
+        bleAddActRow(BLE_ACT_KEY | HID_VOL_DOWN, "Volume -", C_WHITE);
+        bleAddActRow(BLE_ACT_KEY | HID_NEXT, "Next Track", C_WHITE);
+        bleAddActRow(BLE_ACT_KEY | HID_PREV, "Prev Track", C_WHITE);
+        bleAddActRow(BLE_ACT_KEY | HID_MUTE, "Mute", C_WHITE);
+        bleAddActRow(BLE_ACT_KEY | HID_STOP, "Stop Media", C_WHITE);
+        bleAddActRow(BLE_ACT_KEY | HID_EJECT, "Camera Shutter", C_WHITE);
+        bleAddActRow(BLE_ACT_UNPAIR, "> Unpair all", C_YELLOW);
+        bleAddActRow(BLE_ACT_STOP, "> Stop", C_RED);
       } else {
         if (bleHidMsg.length()) addWrapped(bleHidMsg, C_YELLOW);
         addWrapped("Media and camera controls over BLE HID", C_MUTED);
@@ -2401,12 +2147,11 @@ void bleClick() {
         pageSel = 0;
         scrollPos = 0.0f;
         scrollVel = 0.0f;
-        if (subView == 1) {
-          bleDoScan();
-        } else {
+        if (subView == 1) bleDoScan();
+        else {
           bleMediaStart();
           buildBle();
-          if (bleFirstKeyRow > 0) {               // start on the first key instead of the status row
+          if (bleFirstKeyRow > 0) {
             pageSel = bleFirstKeyRow;
             scrollPos = (float)pageSel;
           }
@@ -2421,9 +2166,7 @@ void bleClick() {
           pageSel = 0;
           scrollPos = 0.0f;
           scrollVel = 0.0f;
-        } else {
-          bleDoScan();
-        }
+        } else bleDoScan();
       }
       break;
     case 2: {
@@ -2433,12 +2176,12 @@ void bleClick() {
         const char *name = "key";
         switch (bit) {
           case HID_PLAY_PAUSE: name = "Play/Pause"; break;
-          case HID_VOL_UP:     name = (lines[pageSel].l == "Camera Shutter") ? "Shutter" : "Vol+"; break;
-          case HID_VOL_DOWN:   name = "Vol-"; break;
-          case HID_NEXT:       name = "Next"; break;
-          case HID_PREV:       name = "Prev"; break;
-          case HID_MUTE:       name = "Mute"; break;
-          case HID_STOP:       name = "Stop"; break;
+          case HID_VOL_UP: name = (lines[pageSel].l == "Camera Shutter") ? "Shutter" : "Vol+"; break;
+          case HID_VOL_DOWN: name = "Vol-"; break;
+          case HID_NEXT: name = "Next"; break;
+          case HID_PREV: name = "Prev"; break;
+          case HID_MUTE: name = "Mute"; break;
+          case HID_STOP: name = "Stop"; break;
         }
         bleMediaKey(bit, name);
       } else if (act == BLE_ACT_STOP) {
@@ -2482,18 +2225,12 @@ void bleBack() {
 void pollBle() {
   if (!bleNimReady) return;
   unsigned long now = millis();
-
-  // non-blocking key release
   if (bleKeyPending && (long)(now - bleKeyReleaseAt) >= 0) {
     bleMediaSend(0);
     bleKeyPending = false;
   }
-  // keep advertising while we wait for a phone / PC (advertising stops after a disconnect)
-  if (bleHidOn && !bleHidConnected && bleAdv && !bleAdv->isAdvertising()) {
-    bleAdv->start();
-  }
+  if (bleHidOn && !bleHidConnected && bleAdv && !bleAdv->isAdvertising()) bleAdv->start();
 
-  // refresh the screen + LED when the link state changes
   static bool lastConn = false;
   static bool lastReady = false;
   bool c = bleHidConnected;
@@ -2503,10 +2240,9 @@ void pollBle() {
     if (!c && lastConn && bleHidOn) bleHidMsg = "Disconnected";
     lastConn = c;
     lastReady = r;
-    if (page == BLE_PAGE) lastDraw = 0;            // rebuild on the next loop pass
+    if (page == BLE_PAGE) lastDraw = 0;
   }
 }
-
 int placeState = 0;
 int placeHttp = 0;
 String placeName = "";
@@ -5852,6 +5588,10 @@ void setup() {
   lastActivity = millis();
   lastAnimMs = millis();
   enterPage(MENU);
+  deauthInit();
+  deauthSetUiCallback([](){ uiDirty = true; });
+  evilPortalInit();
+  beaconSpamInit();
 }
 
 void loop() {
@@ -5875,6 +5615,12 @@ void loop() {
   qrPoll();
   vaultPoll();
   dimUpdate();
+  deauthPoll();
+  evilPortalPoll();
+  snifferPoll();
+  channelAnalyzerPoll();
+  jamDetectPoll();
+  beaconSpamPoll();
 
   if (page != MENU && millis() - lastDraw >= (page == CLOCK_PAGE ? (uint32_t)250 : PAGE_REFRESH_MS)) {
     lastDraw = millis();

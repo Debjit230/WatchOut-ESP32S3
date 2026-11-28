@@ -1,0 +1,211 @@
+// Prisma schema for the Student Management System (MySQL)
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================================
+// ENUMS
+// ============================================================================
+
+enum Role {
+  ADMIN
+  FACULTY
+  STUDENT
+}
+
+enum AttendanceStatus {
+  PRESENT
+  ABSENT
+  LATE
+}
+
+enum ExamType {
+  ASSIGNMENT
+  INTERNAL
+  MIDTERM
+  FINAL
+}
+
+enum NoticeAudience {
+  ALL
+  STUDENTS
+  FACULTY
+}
+
+enum NoticePriority {
+  NORMAL
+  IMPORTANT
+  URGENT
+}
+
+// ============================================================================
+// MODELS
+// ============================================================================
+
+/// Core authentication and identity record for all system users.
+model User {
+  id           Int      @id @default(autoincrement())
+  name         String
+  email        String   @unique
+  passwordHash String
+  role         Role
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  // One-to-one role-specific profiles
+  studentProfile StudentProfile?
+  facultyProfile FacultyProfile?
+
+  // Activity and authorship relations
+  notices          Notice[]
+  auditLogs        AuditLog[]
+  markedAttendance Attendance[]
+  enteredMarks     Mark[]
+}
+
+/// Academic department (e.g. CSE, LT, FT).
+model Department {
+  id   Int    @id @default(autoincrement())
+  name String @unique
+  code String @unique
+
+  students StudentProfile[]
+  faculty  FacultyProfile[]
+  courses  Course[]
+}
+
+/// Extended academic profile for users with role STUDENT.
+model StudentProfile {
+  id           Int       @id @default(autoincrement())
+  userId       Int       @unique
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  rollNo       String    @unique
+  departmentId Int
+  department   Department @relation(fields: [departmentId], references: [id], onDelete: Restrict)
+  semester     Int
+  batchYear    Int
+  phone        String?
+  guardianName String?
+  address      String?
+  dateOfBirth  DateTime?
+
+  enrollments Enrollment[]
+  attendance  Attendance[]
+  marks       Mark[]
+}
+
+/// Extended academic profile for users with role FACULTY.
+model FacultyProfile {
+  id           Int        @id @default(autoincrement())
+  userId       Int        @unique
+  user         User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  employeeId   String     @unique
+  departmentId Int
+  department   Department @relation(fields: [departmentId], references: [id], onDelete: Restrict)
+  designation  String
+  phone        String?
+
+  courses Course[]
+}
+
+/// Academic subject/course offered by a department in a specific semester.
+model Course {
+  id           Int             @id @default(autoincrement())
+  code         String          @unique
+  name         String
+  credits      Int
+  semester     Int
+  departmentId Int
+  department   Department      @relation(fields: [departmentId], references: [id], onDelete: Restrict)
+  facultyId    Int?
+  faculty      FacultyProfile? @relation(fields: [facultyId], references: [id], onDelete: SetNull)
+
+  enrollments Enrollment[]
+  attendance  Attendance[]
+  marks       Mark[]
+}
+
+/// Join record linking a student to an enrolled course.
+model Enrollment {
+  id        Int            @id @default(autoincrement())
+  studentId Int
+  student   StudentProfile @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  courseId  Int
+  course    Course         @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  createdAt DateTime       @default(now())
+
+  @@unique([studentId, courseId])
+}
+
+/// Daily attendance record for a student in a course on a calendar date.
+model Attendance {
+  id         Int              @id @default(autoincrement())
+  studentId  Int
+  student    StudentProfile   @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  courseId   Int
+  course     Course           @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  date       DateTime         @db.Date
+  status     AttendanceStatus
+  markedById Int
+  markedBy   User             @relation(fields: [markedById], references: [id], onDelete: Restrict)
+  createdAt  DateTime         @default(now())
+  updatedAt  DateTime         @updatedAt
+
+  @@unique([studentId, courseId, date])
+  @@index([courseId, date])
+}
+
+/// Assessment score for a student in a course and exam category.
+model Mark {
+  id            Int            @id @default(autoincrement())
+  studentId     Int
+  student       StudentProfile @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  courseId      Int
+  course        Course         @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  examType      ExamType
+  maxMarks      Float
+  marksObtained Float
+  remarks       String?
+  enteredById   Int
+  enteredBy     User           @relation(fields: [enteredById], references: [id], onDelete: Restrict)
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+
+  @@unique([studentId, courseId, examType])
+}
+
+/// Campus-wide or role-targeted announcement posted by an admin/staff user.
+model Notice {
+  id         Int            @id @default(autoincrement())
+  title      String
+  body       String         @db.Text
+  audience   NoticeAudience @default(ALL)
+  priority   NoticePriority @default(NORMAL)
+  postedById Int
+  postedBy   User           @relation(fields: [postedById], references: [id], onDelete: Cascade)
+  createdAt  DateTime       @default(now())
+  expiresAt  DateTime?
+
+  @@index([createdAt])
+}
+
+/// Append-only audit trail for administrative and academic actions.
+model AuditLog {
+  id        Int      @id @default(autoincrement())
+  userId    Int?
+  user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  action    String
+  entity    String
+  entityId  Int?
+  details   Json?
+  createdAt DateTime @default(now())
+
+  @@index([entity, entityId])
+}

@@ -29,6 +29,8 @@
 #include "channel_analyzer.h"
 #include "jam_detect.h"
 #include "beacon_spam.h"
+#include "nrf_jammer.h"   
+
 // ==========================
 
 #if __has_include("esp_adc/adc_oneshot.h")
@@ -390,6 +392,7 @@ const uint32_t BLE_ENTRY_TTL_MS = 20000;
 
 bool loraOK = false;
 bool loraTried = false;
+bool loraAsleep = false;
 uint32_t loraPackets = 0;
 int loraRSSI = 0;
 String loraMessage = "Waiting for packet";

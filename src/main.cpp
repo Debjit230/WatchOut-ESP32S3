@@ -2297,25 +2297,34 @@ static const char TRACK_HTML[] PROGMEM = R"HTML(<!doctype html><html><head>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>WatchOut Tracker</title>
 <link rel=stylesheet href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
-<style>html,body{margin:0;height:100%;font-family:sans-serif}#m{height:100%}
-#i{position:absolute;z-index:999;left:8px;right:8px;top:8px;background:#000c;color:#fff;
-padding:8px 12px;border-radius:12px;font-size:14px}#i a{color:#6cf}</style></head><body>
-<div id=i>Waiting for GPS...</div><div id=m></div>
+<style>
+:root{color-scheme:dark}*{box-sizing:border-box}
+html,body{margin:0;height:100%;font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#07111f}
+#m{height:100%}.panel{position:absolute;z-index:999;left:max(12px,env(safe-area-inset-left));right:max(12px,env(safe-area-inset-right));top:max(12px,env(safe-area-inset-top));max-width:520px;margin:auto;background:rgba(7,17,31,.94);color:#eef6ff;border:1px solid rgba(255,255,255,.12);border-radius:16px;box-shadow:0 12px 32px rgba(0,0,0,.32);backdrop-filter:blur(12px);overflow:hidden}
+.head{display:flex;align-items:center;justify-content:space-between;padding:12px 14px}.status{display:flex;align-items:center;gap:8px;font-size:14px;font-weight:700}.dot{width:9px;height:9px;border-radius:50%;background:#ffb86b;box-shadow:0 0 12px #ffb86b}.dot.live{background:#55d6a8;box-shadow:0 0 12px #55d6a8}.head a{color:#78caff;text-decoration:none;font-size:13px;font-weight:700}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);border-top:1px solid rgba(255,255,255,.09)}.stat{padding:9px 10px;border-right:1px solid rgba(255,255,255,.09)}.stat:last-child{border:0}.stat b{display:block;font-size:14px}.stat span{display:block;color:#9fb0c3;font-size:10px;text-transform:uppercase;margin-top:3px}
+.leaflet-control-attribution{font-size:10px}.leaflet-tile-pane{filter:saturate(.82) brightness(.92)}
+@media(max-width:480px){.panel{left:8px;right:8px}.stats{grid-template-columns:repeat(2,1fr)}.stat:nth-child(2){border-right:0}.stat:nth-child(-n+2){border-bottom:1px solid rgba(255,255,255,.09)}}
+</style></head><body>
+<div class=panel><div class=head><div class=status><i id=d class=dot></i><span id=i>Connecting to GPS...</span></div><a id=g href="#" target="_blank" rel="noopener" hidden>Open map</a></div><div class=stats><div class=stat><b id=la>--</b><span>Latitude</span></div><div class=stat><b id=lo>--</b><span>Longitude</span></div><div class=stat><b id=sp>--</b><span>Speed</span></div><div class=stat><b id=al>--</b><span>Altitude</span></div></div></div>
+<div id=m></div>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
 var map=L.map('m').setView([20,78],4),mk=null,first=true,
-tr=L.polyline([],{color:'#0af',weight:4}).addTo(map);
+tr=L.polyline([],{color:'#38bdf8',weight:4,opacity:.9}).addTo(map);
 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'&copy; OpenStreetMap'}).addTo(map);
 function tick(){fetch('/loc').then(r=>r.json()).then(d=>{
-var i=document.getElementById('i');
-if(!d.fix){i.textContent='No GPS fix ('+d.sats+' sats)';return;}
+var i=document.getElementById('i'),dot=document.getElementById('d');
+if(!d.fix){dot.className='dot';i.textContent='Waiting for GPS fix · '+d.sats+' sats';document.getElementById('g').hidden=true;return;}
 var p=[d.lat,d.lon];
-if(!mk)mk=L.marker(p).addTo(map);else mk.setLatLng(p);
+dot.className='dot live';i.textContent='GPS live · '+d.sats+' sats';
+document.getElementById('la').textContent=d.lat.toFixed(5);document.getElementById('lo').textContent=d.lon.toFixed(5);
+document.getElementById('sp').textContent=d.spd+' km/h';document.getElementById('al').textContent=(d.alt||0).toFixed(1)+' m';
+var g=document.getElementById('g');g.hidden=false;g.href='https://www.google.com/maps?q='+d.lat+','+d.lon;
+if(!mk)mk=L.circleMarker(p,{radius:8,color:'#fff',weight:2,fillColor:'#38bdf8',fillOpacity:1}).addTo(map);else mk.setLatLng(p);
 tr.addLatLng(p);
 if(first){map.setView(p,17);first=false}else map.panTo(p);
-i.innerHTML=d.lat.toFixed(5)+', '+d.lon.toFixed(5)+' &middot; '+d.spd+' km/h &middot; '+d.sats+
-' sats &middot; <a href="https://www.google.com/maps?q='+d.lat+','+d.lon+'">Google Maps</a>';
-}).catch(function(){})}
+}).catch(function(){document.getElementById('d').className='dot';document.getElementById('i').textContent='Watch connection lost'})}
 tick();setInterval(tick,3000);
 </script></body></html>)HTML";
 
@@ -3922,31 +3931,25 @@ static const char QR_HTML[] PROGMEM = R"HTML(<!doctype html><html><head>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>WatchOut QR</title>
 <style>
-body{font-family:sans-serif;margin:0;padding:16px;background:#111;color:#fff}
-h2{margin:0 0 12px}h3{margin:22px 0 6px}
-textarea{width:100%;height:120px;box-sizing:border-box;font-size:16px;padding:10px;border-radius:10px;border:0}
-button{margin-top:10px;width:100%;padding:14px;font-size:17px;border:0;border-radius:10px;background:#0a84ff;color:#fff}
-input[type=file]{width:100%;margin-top:6px;font-size:15px}
-p{color:#aaa;font-size:14px;margin:4px 0}
-#s{margin-top:14px;font-size:16px;color:#6cf;min-height:20px}
-</style></head><body>
-<h2>WatchOut QR</h2>
-<textarea id=t maxlength=367 placeholder="Type text or a link"></textarea>
-<button onclick="send()">Send to watch</button>
-<h3>Or send a picture</h3>
-<p>Pick a picture that contains a QR code. The watch will draw it again.</p>
-<input type=file id=f accept="image/*" onchange="pic(this.files[0])">
-<canvas id=c hidden></canvas>
-<div id=s></div>
+:root{color-scheme:dark}*{box-sizing:border-box}body{font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;margin:0;min-height:100vh;background:linear-gradient(145deg,#091426,#111827);color:#f4f7fb}main{width:min(560px,calc(100% - 28px));margin:28px auto}.brand{display:flex;align-items:center;gap:12px;margin-bottom:16px}.logo{width:42px;height:42px;border-radius:12px;display:grid;place-items:center;background:#38bdf8;color:#082f49;font-weight:900}.brand h1{font-size:22px;margin:0}.brand p{margin:3px 0 0;color:#94a3b8;font-size:13px}.card{background:rgba(17,24,39,.92);border:1px solid rgba(148,163,184,.16);border-radius:18px;padding:18px;margin-top:12px;box-shadow:0 16px 40px rgba(0,0,0,.18)}.card h2{font-size:15px;margin:0 0 12px}textarea{width:100%;height:112px;resize:vertical;border:1px solid #334155;border-radius:12px;padding:12px;background:#0b1220;color:#fff;font-size:16px}.meta{display:flex;justify-content:flex-end;color:#94a3b8;font-size:12px;margin-top:6px}button{width:100%;border:0;border-radius:11px;padding:13px;background:#38bdf8;color:#082f49;font-size:16px;font-weight:800;cursor:pointer}button:disabled{opacity:.55}.divider{text-align:center;color:#64748b;font-size:12px;margin:16px 0 -2px}.file{position:relative}.file input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}.file-label{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;min-height:48px;border:1px dashed #475569;border-radius:12px;color:#cbd5e1;font-size:14px}p{color:#94a3b8;font-size:13px;line-height:1.45}#s{min-height:22px;margin:14px 2px 0;text-align:center;font-size:14px;color:#7dd3fc}
+</style></head><body><main>
+<div class=brand><div class=logo>QR</div><div><h1>WatchOut QR</h1><p>Send text or decode a picture</p></div></div>
+<section class=card><h2>Text or link</h2><textarea id=t maxlength=367 placeholder="Type text or paste a link"></textarea><div class=meta><span id=c>0 / 367</span></div><button id=b onclick="send()">Send to watch</button></section>
+<div class=divider>OR</div><section class=card><h2>Picture containing a QR code</h2><label class=file><span class=file-label>Choose an image</span><input type=file id=f accept="image/*" onchange="pic(this.files[0])"></label><p>The image is decoded on your phone and the result is sent to the watch.</p></section>
+<canvas id=cav hidden></canvas><div id=s role=status aria-live=polite></div>
+</main>
 <script>
 function st(m){document.getElementById('s').textContent=m}
+var ta=document.getElementById('t');ta.addEventListener('input',function(){document.getElementById('c').textContent=ta.value.length+' / 367'});
 function send(){
   var v=document.getElementById('t').value.trim();
   if(!v){st('Type something first');return}
+  var b=document.getElementById('b');b.disabled=true;b.textContent='Sending...';
   fetch('/set',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},
     body:'t='+encodeURIComponent(v)})
-  .then(function(r){if(r.ok){st('Sent to watch!')}else{r.text().then(function(m){st(m||('Error '+r.status))})}})
-  .catch(function(){st('Connection lost')})
+  .then(function(r){if(r.ok){st('Sent to watch!')}else{return r.text().then(function(m){throw new Error(m||('Error '+r.status))})}})
+  .catch(function(e){st(e.message==='Failed to fetch'?'Connection lost':e.message)})
+  .finally(function(){b.disabled=false;b.textContent='Send to watch'})
 }
 async function pic(file){
   if(!file)return;
@@ -3954,7 +3957,7 @@ async function pic(file){
   try{
     var bmp=await createImageBitmap(file);
     var sc=Math.min(1,1000/Math.max(bmp.width,bmp.height));
-    var c=document.getElementById('c');
+    var c=document.getElementById('cav');
     c.width=Math.round(bmp.width*sc);c.height=Math.round(bmp.height*sc);
     var x=c.getContext('2d');
     x.drawImage(bmp,0,0,c.width,c.height);

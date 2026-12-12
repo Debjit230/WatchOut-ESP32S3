@@ -588,27 +588,26 @@ static const char VLT_WEB_HTML[] PROGMEM = R"HTML(<!doctype html><html><head>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>WatchOut password vault</title>
 <style>
-body{font-family:sans-serif;max-width:560px;margin:32px auto;padding:0 16px;background:#111;color:#fff}
-input,button{box-sizing:border-box;width:100%;margin:8px 0;padding:13px;font-size:16px;border:0;border-radius:8px}
-button{background:#a64de0;color:#fff;font-weight:bold}p{color:#bbb;line-height:1.45}
-#s{min-height:24px;color:#7df}
-</style></head><body>
-<h2>Password vault</h2>
-<p>Enter the same details as <b>Add entry</b> on the device. A matching name updates that entry.</p>
-<form id=f>
+:root{color-scheme:dark}*{box-sizing:border-box}body{font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;margin:0;min-height:100vh;background:linear-gradient(145deg,#101018,#191326);color:#f8f5ff}main{width:min(520px,calc(100% - 28px));margin:28px auto}.brand{margin-bottom:16px}.brand h1{margin:0;font-size:24px}.brand p{margin:6px 0 0;color:#b8afc7;font-size:14px}.card{background:rgba(28,24,38,.96);border:1px solid rgba(196,181,253,.15);border-radius:18px;padding:20px;box-shadow:0 18px 44px rgba(0,0,0,.24)}label{display:block;margin-top:14px;color:#ddd6e8;font-size:13px;font-weight:700}input{box-sizing:border-box;width:100%;margin-top:7px;padding:13px;border:1px solid #493d59;border-radius:10px;background:#15121d;color:#fff;font-size:16px}input:focus{outline:2px solid #c084fc;outline-offset:1px;border-color:transparent}.secret{position:relative}.secret input{padding-right:74px}.secret button{position:absolute;right:7px;bottom:7px;width:auto;margin:0;padding:6px 8px;background:transparent;color:#d8b4fe;font-size:12px}button{box-sizing:border-box;width:100%;margin-top:18px;padding:13px;border:0;border-radius:11px;background:#a855f7;color:#fff;font-size:16px;font-weight:800;cursor:pointer}button:disabled{opacity:.55}#s{min-height:24px;margin:12px 2px 0;color:#d8b4fe;text-align:center}
+</style></head><body><main>
+<div class=brand><h1>Password vault</h1><p>Add or update an entry using the import token shown on the device.</p></div>
+<div class=card><form id=f>
 <label>Name<input name=name maxlength=24 required autocomplete=off></label>
 <label>Username / email<input name=user maxlength=63 autocomplete=username></label>
-<label>Password<input name=pass type=password maxlength=63 required autocomplete=new-password></label>
-<label>Import token<input id=t type=password autocomplete=off required></label>
-<button>Add entry</button></form><p id=s></p>
+<label class=secret>Password<input name=pass type=password maxlength=63 required autocomplete=new-password><button type=button onclick="toggle(this,'pass')">Show</button></label>
+<label class=secret>Import token<input id=t type=password autocomplete=off required><button type=button onclick="toggle(this,'t')">Show</button></label>
+<button id=b>Add entry</button></form><p id=s role=status aria-live=polite></p></div>
+</main>
 <script>
+function toggle(b,n){var i=n==='t'?document.getElementById(n):document.querySelector('[name='+n+']');i.type=i.type==='password'?'text':'password';b.textContent=i.type==='password'?'Show':'Hide'}
 document.getElementById('f').addEventListener('submit',async function(e){
- e.preventDefault();var s=document.getElementById('s');s.textContent='Saving entry...';
+ e.preventDefault();var s=document.getElementById('s'),b=document.getElementById('b');s.textContent='Saving entry...';b.disabled=true;b.textContent='Saving...';
  try{var r=await fetch('/add',{method:'POST',headers:{'X-Vault-Token':document.getElementById('t').value,
  'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(new FormData(this))});
  s.textContent=await r.text();if(r.ok){this.elements.name.value='';this.elements.user.value='';
  this.elements.pass.value='';this.elements.name.focus();}}
  catch(_){s.textContent='Could not save entry; check the connection.'}
+ finally{b.disabled=false;b.textContent='Add entry'}
 });
 </script></body></html>)HTML";
 

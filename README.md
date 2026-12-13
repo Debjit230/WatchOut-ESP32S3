@@ -38,6 +38,7 @@ It's built as a "multi-tester" / maker's toolkit — equal parts smartwatch, RF 
 
 ### 🛰️ GPS
 - **Position** — live fix status, lat/lon/altitude/speed, satellite count, HDOP, and raw NMEA character count. On-demand **reverse geocoding** (via BigDataCloud, falling back to OpenStreetMap Nominatim) resolves your GPS fix to a place name.
+- **Live Location** — displays an OpenStreetMap tile map directly on the watch, centered on the current GPS fix with a position marker and recent trail. Requires a GPS fix and internet-connected Wi-Fi; map tiles are downloaded as the location moves.
 - **Tracker** — a self-hosted live tracking web page (Leaflet + OpenStreetMap tiles) served at `watchout.local`, plus optional uploads to any [Traccar](https://www.traccar.org/)-compatible server over the OsmAnd protocol. Can optionally beacon position over LoRa for a second node to follow.
 
 ### 📻 LoRa (433 MHz, SX1278)
@@ -130,6 +131,7 @@ Built against the **ESP32 Arduino core** (ESP32-S3 target, PSRAM enabled). Insta
 | `RF24` (TMRh20) | NRF24L01+ driver / spectrum sweep |
 | `TinyGPSPlus` | NMEA parsing |
 | `Adafruit GFX` + `Adafruit ST7789` | Display driver + canvas |
+| `PNGdec` | Decoding OpenStreetMap tiles for the on-device GPS map |
 | `IRremote` (4.x) | IR capture/decode/send — `RAW_BUFFER_LENGTH` is overridden **before** including the library so long AC-remote frames don't overflow |
 | `QRCode` (ricmoo) | On-device QR code generation |
 | Built-in: `WiFi`, `HTTPClient`, `WiFiClientSecure`, `WebServer`, `ESPmDNS`, `Preferences`, `esp_wifi`, `esp_adc/adc_oneshot` (optional) | Networking, embedded web servers, flash storage, promiscuous Wi-Fi sniffing, ADC |
@@ -175,6 +177,7 @@ Main Menu
 │  └─ Media Cmd            (BLE HID remote)
 ├─ GPS
 │  ├─ Position             (+ Place lookup)
+│  ├─ Live Location         (on-device map + GPS trail)
 │  └─ Tracker              (live map + Traccar upload)
 ├─ LoRa
 │  ├─ Status

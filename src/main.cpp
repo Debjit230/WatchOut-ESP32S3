@@ -8,6 +8,9 @@
 #include <TinyGPSPlus.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7789.h>
+#define MATCH PNGDEC_INFLATE_MATCH
+#include <PNGdec.h>
+#undef MATCH
 #define RAW_BUFFER_LENGTH 750
 #include <IRremote.hpp>
 #include <HTTPClient.h>
@@ -16,6 +19,7 @@
 #include <ESPmDNS.h>
 #include <Preferences.h>
 #include <qrcode.h>
+#include "esp_heap_caps.h"
 #include "soc/soc.h"
 #include "soc/rtc_cntl_reg.h"
 
@@ -32,6 +36,17 @@
 #include "nrf_jammer.h"   
 
 // ==========================
+
+extern "C" void s3_rgb565(uint8_t *src, uint8_t *dest, int count, bool bigEndian) {
+  uint16_t *pixels = (uint16_t *)dest;
+  for (int i = 0; i < count; i++) {
+    uint16_t pixel = (uint16_t)(src[2] >> 3) |
+                     (uint16_t)((src[1] >> 2) << 5) |
+                     (uint16_t)((src[0] >> 3) << 11);
+    pixels[i] = bigEndian ? __builtin_bswap16(pixel) : pixel;
+    src += 4;
+  }
+}
 
 #if __has_include("esp_adc/adc_oneshot.h")
   #include "esp_adc/adc_oneshot.h"
@@ -166,6 +181,7 @@ uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
 
 bool lightMode = false;
 bool trackerOn = false;
+bool liveLocationOwnsTracker = false;
 
 uint16_t bgColor() { return lightMode ? 0xFFFF : 0x0000; }
 
@@ -216,6 +232,8 @@ void pollNRF24Spectrum();
 bool nrfLongClick();
 void buildNRF24();
 void renderNRFSpectrum();
+void renderGPSLiveLocation();
+void gpsMapUpdate();
 void buildWifi();
 void kbPress();
 void kbOpen();
@@ -1250,6 +1268,7 @@ void renderUI() {
   else if (jamDetectActive())       renderJamDetect();
   else if (beaconSpamActive())      renderBeaconSpam();
   else if (qrActive()) renderQR();
+  else if (page == GPS_PAGE && subView == 3) renderGPSLiveLocation();
   else if (page == NRF24_PAGE && subView == 2) renderNRFSpectrum();
   else renderPage();
 }
@@ -2520,12 +2539,376 @@ void buildGPSTracker() {
 void buildGPS() {
   if (subView == 1) buildGPSPosition();
   else if (subView == 2) buildGPSTracker();
+  else if (subView == 3) {
+    gpsMapUpdate();
+    uiDirty = true;
+  }
   else {
     startLines();
     addLine("Position", "", C_WHITE, C_WHITE);
+    addLine("Live Location", "", C_WHITE, C_WHITE);
     addLine("Tracker", trackerOn ? "ON" : "OFF", C_WHITE, trackerOn ? C_GREEN : C_MUTED);
     finishLines();
   }
+}
+
+static const int GPS_MAP_ZOOM = 16;
+static const int GPS_MAP_TILE_SIZE = 256;
+static const int GPS_MAP_GRID_SIZE = GPS_MAP_TILE_SIZE * 2;
+static const int GPS_MAP_TOP = 52;
+static const int GPS_MAP_HEIGHT = 168;
+static const size_t GPS_TILE_BUFFER_SIZE = 128 * 1024;
+static const int GPS_TRAIL_CAPACITY = 48;
+
+struct GPSMapPoint {
+  double lat;
+  double lon;
+};
+
+PNG gpsMapPng;
+uint16_t *gpsMapPixels = nullptr;
+uint8_t *gpsTilePngData = nullptr;
+uint16_t gpsTileLine[GPS_MAP_TILE_SIZE];
+volatile bool gpsMapLoading = false;
+volatile bool gpsMapLoaded = false;
+volatile int gpsMapRequestedX = 0;
+volatile int gpsMapRequestedY = 0;
+int gpsMapTileX = 0;
+int gpsMapTileY = 0;
+int gpsMapPreviousX = 0;
+int gpsMapPreviousY = 0;
+bool gpsMapReuseTiles = false;
+bool gpsMapHasCache = false;
+int gpsMapDrawX = 0;
+int gpsMapDrawY = 0;
+int gpsMapError = 0;
+unsigned long gpsMapLastAttempt = 0;
+GPSMapPoint gpsTrail[GPS_TRAIL_CAPACITY];
+int gpsTrailCount = 0;
+int gpsTrailNext = 0;
+double gpsTrailLastLat = 0;
+double gpsTrailLastLon = 0;
+bool gpsTrailHasLast = false;
+double gpsMapCenterLat = 0;
+double gpsMapCenterLon = 0;
+bool gpsMapHasCenter = false;
+
+void gpsMapProject(double lat, double lon, double &x, double &y) {
+  const double worldSize = (double)(1UL << GPS_MAP_ZOOM) * GPS_MAP_TILE_SIZE;
+  if (lat > 85.05112878) lat = 85.05112878;
+  if (lat < -85.05112878) lat = -85.05112878;
+  if (lon > 180.0) lon = 180.0;
+  if (lon < -180.0) lon = -180.0;
+  double latRad = lat * 0.017453292519943295;
+  x = (lon + 180.0) / 360.0 * worldSize;
+  y = (1.0 - asinh(tan(latRad)) / 3.14159265358979323846) * 0.5 * worldSize;
+}
+
+int gpsMapTileDraw(PNGDRAW *draw) {
+  if (!gpsMapPixels || !draw || draw->y < 0 || draw->y >= GPS_MAP_TILE_SIZE ||
+      draw->iWidth != GPS_MAP_TILE_SIZE) return 1;
+  gpsMapPng.getLineAsRGB565(draw, gpsTileLine, PNG_RGB565_LITTLE_ENDIAN, 0xFFFFFF);
+  uint16_t *dest = gpsMapPixels +
+      (gpsMapDrawY * GPS_MAP_TILE_SIZE + draw->y) * GPS_MAP_GRID_SIZE +
+      gpsMapDrawX * GPS_MAP_TILE_SIZE;
+  memcpy(dest, gpsTileLine, sizeof(gpsTileLine));
+  return 1;
+}
+
+bool gpsMapDownloadTile(int tileX, int tileY, int destX, int destY) {
+  if (!gpsTilePngData) return false;
+  String url = String("https://tile.openstreetmap.org/") + GPS_MAP_ZOOM + "/" +
+               tileX + "/" + tileY + ".png";
+  WiFiClientSecure tls;
+  tls.setInsecure();
+  HTTPClient http;
+  http.setConnectTimeout(6000);
+  http.setTimeout(7000);
+  http.useHTTP10(true);
+  if (!http.begin(tls, url)) return false;
+  http.setUserAgent("WatchOut-ESP32S3/2.x (+https://github.com/Debjit230/WatchOut-ESP32S3)");
+  http.addHeader("Accept-Encoding", "identity");
+  int status = http.GET();
+  if (status != HTTP_CODE_OK) {
+    http.end();
+    return false;
+  }
+
+  int expected = http.getSize();
+  if (expected > (int)GPS_TILE_BUFFER_SIZE) {
+    http.end();
+    return false;
+  }
+  WiFiClient *stream = http.getStreamPtr();
+  size_t received = 0;
+  unsigned long started = millis();
+  while (stream && millis() - started < 12000 &&
+         (expected < 0 || received < (size_t)expected)) {
+    int available = stream->available();
+    if (available > 0) {
+      size_t remaining = GPS_TILE_BUFFER_SIZE - received;
+      size_t chunk = (size_t)available;
+      if (chunk > remaining) chunk = remaining;
+      if (expected >= 0 && chunk > (size_t)expected - received)
+        chunk = (size_t)expected - received;
+      if (!chunk) break;
+      size_t count = stream->readBytes(gpsTilePngData + received, chunk);
+      received += count;
+      if (!count) break;
+    } else if (!http.connected()) {
+      break;
+    } else {
+      delay(2);
+    }
+    if (received >= GPS_TILE_BUFFER_SIZE) break;
+  }
+  http.end();
+  if (received < 8 || (expected >= 0 && received != (size_t)expected)) return false;
+
+  gpsMapDrawX = destX;
+  gpsMapDrawY = destY;
+  int opened = gpsMapPng.openRAM(gpsTilePngData, (int)received, gpsMapTileDraw);
+  if (opened != PNG_SUCCESS) return false;
+  bool dimensionsOk = gpsMapPng.getWidth() == GPS_MAP_TILE_SIZE &&
+                      gpsMapPng.getHeight() == GPS_MAP_TILE_SIZE;
+  int decoded = dimensionsOk ? gpsMapPng.decode(nullptr, 0) : PNG_INVALID_FILE;
+  gpsMapPng.close();
+  return dimensionsOk && decoded == PNG_SUCCESS;
+}
+
+void gpsMapLoadTask(void *) {
+  int gridX = gpsMapRequestedX;
+  int gridY = gpsMapRequestedY;
+  int previousX = gpsMapPreviousX;
+  int previousY = gpsMapPreviousY;
+  bool reuseTiles = gpsMapReuseTiles;
+  bool ok = true;
+  for (int y = 0; y < 2 && ok; y++) {
+    for (int x = 0; x < 2; x++) {
+      int tileX = gridX + x;
+      int tileY = gridY + y;
+      if (reuseTiles && tileX >= previousX && tileX < previousX + 2 &&
+          tileY >= previousY && tileY < previousY + 2) continue;
+      ok = gpsMapDownloadTile(tileX, tileY, x, y);
+      if (!ok) {
+        gpsMapError = -1;
+        break;
+      }
+    }
+  }
+  if (ok) {
+    gpsMapTileX = gridX;
+    gpsMapTileY = gridY;
+    gpsMapError = 0;
+    gpsMapHasCache = true;
+    gpsMapLoaded = true;
+  } else {
+    gpsMapHasCache = false;
+  }
+  gpsMapLoading = false;
+  vTaskDelete(nullptr);
+}
+
+void gpsMapShiftCache(int deltaX, int deltaY) {
+  if (!gpsMapPixels) return;
+  const size_t rowPixels = GPS_MAP_GRID_SIZE;
+  const size_t halfBytes = GPS_MAP_TILE_SIZE * rowPixels * sizeof(uint16_t);
+  if (deltaY > 0) {
+    memmove(gpsMapPixels, gpsMapPixels + GPS_MAP_TILE_SIZE * rowPixels, halfBytes);
+    memset(gpsMapPixels + GPS_MAP_TILE_SIZE * rowPixels, 0,
+           halfBytes);
+  } else if (deltaY < 0) {
+    memmove(gpsMapPixels + GPS_MAP_TILE_SIZE * rowPixels, gpsMapPixels, halfBytes);
+    memset(gpsMapPixels, 0, halfBytes);
+  }
+  if (deltaX > 0) {
+    for (int y = 0; y < GPS_MAP_GRID_SIZE; y++) {
+      uint16_t *row = gpsMapPixels + y * rowPixels;
+      memmove(row, row + GPS_MAP_TILE_SIZE, GPS_MAP_TILE_SIZE * sizeof(uint16_t));
+      memset(row + GPS_MAP_TILE_SIZE, 0, GPS_MAP_TILE_SIZE * sizeof(uint16_t));
+    }
+  } else if (deltaX < 0) {
+    for (int y = 0; y < GPS_MAP_GRID_SIZE; y++) {
+      uint16_t *row = gpsMapPixels + y * rowPixels;
+      memmove(row + GPS_MAP_TILE_SIZE, row, GPS_MAP_TILE_SIZE * sizeof(uint16_t));
+      memset(row, 0, GPS_MAP_TILE_SIZE * sizeof(uint16_t));
+    }
+  }
+}
+
+void gpsMapUpdate() {
+  if (!trackerOn || WiFi.status() != WL_CONNECTED ||
+      !gps.location.isValid() || gps.location.age() >= 5000) return;
+
+  double worldX, worldY;
+  gpsMapProject(gps.location.lat(), gps.location.lng(), worldX, worldY);
+  gpsMapCenterLat = gps.location.lat();
+  gpsMapCenterLon = gps.location.lng();
+  gpsMapHasCenter = true;
+
+  unsigned long worldTiles = 1UL << GPS_MAP_ZOOM;
+  int gridX = (int)floor(worldX / GPS_MAP_TILE_SIZE - 0.5);
+  int gridY = (int)floor(worldY / GPS_MAP_TILE_SIZE - 0.5);
+  if (gridX < 0) gridX = 0;
+  if (gridY < 0) gridY = 0;
+  if (gridX > (int)worldTiles - 2) gridX = (int)worldTiles - 2;
+  if (gridY > (int)worldTiles - 2) gridY = (int)worldTiles - 2;
+  if (gpsMapLoading || (gpsMapLoaded && gridX == gpsMapTileX && gridY == gpsMapTileY))
+    return;
+  if (gpsMapError && millis() - gpsMapLastAttempt < 15000) return;
+
+  if (!gpsMapPixels)
+    gpsMapPixels = (uint16_t *)heap_caps_malloc(
+        GPS_MAP_GRID_SIZE * GPS_MAP_GRID_SIZE * sizeof(uint16_t),
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!gpsTilePngData)
+    gpsTilePngData = (uint8_t *)heap_caps_malloc(
+        GPS_TILE_BUFFER_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!gpsMapPixels || !gpsTilePngData) {
+    gpsMapError = -2;
+    return;
+  }
+
+  int deltaX = gridX - gpsMapTileX;
+  int deltaY = gridY - gpsMapTileY;
+  gpsMapReuseTiles = gpsMapHasCache && gpsMapLoaded &&
+                     abs(deltaX) <= 1 && abs(deltaY) <= 1;
+  gpsMapPreviousX = gpsMapTileX;
+  gpsMapPreviousY = gpsMapTileY;
+  if (gpsMapReuseTiles) gpsMapShiftCache(deltaX, deltaY);
+  gpsMapRequestedX = gridX;
+  gpsMapRequestedY = gridY;
+  gpsMapLastAttempt = millis();
+  gpsMapLoaded = false;
+  gpsMapLoading = true;
+  if (xTaskCreate(gpsMapLoadTask, "gpsMap", 16384, nullptr, 1, nullptr) != pdPASS) {
+    gpsMapLoading = false;
+    gpsMapHasCache = false;
+    gpsMapError = -3;
+  }
+}
+
+void gpsMapRecordTrail() {
+  if (!gps.location.isValid() || gps.location.age() >= 5000) return;
+  double lat = gps.location.lat();
+  double lon = gps.location.lng();
+  if (gpsTrailHasLast && TinyGPSPlus::distanceBetween(
+          gpsTrailLastLat, gpsTrailLastLon, lat, lon) < 3.0) return;
+  gpsTrail[gpsTrailNext] = {lat, lon};
+  gpsTrailNext = (gpsTrailNext + 1) % GPS_TRAIL_CAPACITY;
+  if (gpsTrailCount < GPS_TRAIL_CAPACITY) gpsTrailCount++;
+  gpsTrailLastLat = lat;
+  gpsTrailLastLon = lon;
+  gpsTrailHasLast = true;
+}
+
+void renderGPSLiveLocation() {
+  Adafruit_GFX *g = canvasReady ? (Adafruit_GFX *)canvas : (Adafruit_GFX *)&lcd;
+  const int mapWidth = 240;
+  const int mapHeight = GPS_MAP_HEIGHT;
+  bool fix = gps.location.isValid() && gps.location.age() < 5000;
+  if (fix) {
+    gpsMapCenterLat = gps.location.lat();
+    gpsMapCenterLon = gps.location.lng();
+    gpsMapHasCenter = true;
+    gpsMapRecordTrail();
+  }
+
+  g->fillScreen(bgColor());
+  g->setTextSize(1);
+  g->setTextWrap(false);
+  g->fillRoundRect(3, 5, 3, 22, 1, themeColor(C_CYAN));
+  boldText(g, 12, 8, "Live Location", themeColor(C_WHITE), 2, 1);
+  boldText(g, 12, 32, "Fix", themeColor(C_MUTED), 2, 1);
+  boldText(g, 60, 32, fix ? "VALID" : "NO FIX",
+           themeColor(fix ? C_GREEN : C_YELLOW), 2, 1);
+  g->setTextSize(1);
+  g->setTextColor(themeColor(C_WHITE));
+  g->setCursor(164, 37);
+  g->print("Sats ");
+  g->print(gps.satellites.isValid() ? String(gps.satellites.value()) : String("--"));
+
+  bool canShowMap = gpsMapLoaded && gpsMapPixels && gpsMapHasCenter;
+  int cropX = 0, cropY = 0;
+  double centerX = 0, centerY = 0;
+  if (canShowMap) {
+    gpsMapProject(gpsMapCenterLat, gpsMapCenterLon, centerX, centerY);
+    cropX = (int)lround(centerX - gpsMapTileX * GPS_MAP_TILE_SIZE - mapWidth / 2.0);
+    cropY = (int)lround(centerY - gpsMapTileY * GPS_MAP_TILE_SIZE - mapHeight / 2.0);
+    if (cropX < 0 || cropY < 0 ||
+        cropX + mapWidth > GPS_MAP_GRID_SIZE ||
+        cropY + mapHeight > GPS_MAP_GRID_SIZE) canShowMap = false;
+  }
+
+  if (canShowMap) {
+    uint16_t *screen = canvasReady ? canvas->getBuffer() : nullptr;
+    for (int y = 0; y < mapHeight; y++) {
+      uint16_t *source = gpsMapPixels +
+          (cropY + y) * GPS_MAP_GRID_SIZE + cropX;
+      if (screen) {
+        memcpy(screen + (GPS_MAP_TOP + y) * mapWidth, source, mapWidth * sizeof(uint16_t));
+      } else {
+        g->drawRGBBitmap(0, GPS_MAP_TOP + y, source, mapWidth, 1);
+      }
+    }
+
+    uint16_t trailColor = themeColor(C_CYAN);
+    int prevX = -1, prevY = -1;
+    int first = (gpsTrailNext - gpsTrailCount + GPS_TRAIL_CAPACITY) % GPS_TRAIL_CAPACITY;
+    for (int i = 0; i < gpsTrailCount; i++) {
+      GPSMapPoint &point = gpsTrail[(first + i) % GPS_TRAIL_CAPACITY];
+      double px, py;
+      gpsMapProject(point.lat, point.lon, px, py);
+      int sx = (int)lround(px - gpsMapTileX * GPS_MAP_TILE_SIZE - cropX);
+      int sy = (int)lround(py - gpsMapTileY * GPS_MAP_TILE_SIZE - cropY);
+      if (sx >= 0 && sx < mapWidth && sy >= 0 && sy < mapHeight) {
+        sy += GPS_MAP_TOP;
+        if (prevX >= 0) g->drawLine(prevX, prevY, sx, sy, trailColor);
+        prevX = sx;
+        prevY = sy;
+      } else {
+        prevX = -1;
+        prevY = -1;
+      }
+    }
+
+    int markerX = mapWidth / 2;
+    int markerY = GPS_MAP_TOP + mapHeight / 2;
+    g->fillCircle(markerX, markerY, 8, 0xFFFF);
+    g->fillCircle(markerX, markerY, 6, themeColor(C_CYAN));
+    g->fillCircle(markerX, markerY, 2, 0xFFFF);
+  } else {
+    g->fillRect(0, GPS_MAP_TOP, mapWidth, mapHeight, lightMode ? 0xD6BA : 0x18E3);
+    g->setTextSize(1);
+    g->setTextColor(themeColor(gpsMapError ? C_RED : C_YELLOW));
+    g->setCursor(12, GPS_MAP_TOP + 82);
+    if (WiFi.status() != WL_CONNECTED)
+      g->print(savedSsid.length() ? "Connecting to saved Wi-Fi..." : "Connect to Wi-Fi first");
+    else if (!fix)
+      g->print("Waiting for GPS location...");
+    else if (gpsMapLoading)
+      g->print("Loading map tiles...");
+    else if (gpsMapError == -2)
+      g->print("Not enough memory for map");
+    else if (gpsMapError)
+      g->print("Map download failed; retrying");
+    else
+      g->print("Preparing live map...");
+  }
+
+  g->fillRect(0, 250, 240, 30, bgColor());
+  String latitude = fix ? String(gpsMapCenterLat, 5) : String("--");
+  String longitude = fix ? String(gpsMapCenterLon, 5) : String("--");
+  boldText(g, 12, 225, "Lat", themeColor(C_MUTED), 2, 1);
+  boldText(g, TEXT_RIGHT_X - (int)latitude.length() * 12, 225,
+           latitude, themeColor(fix ? C_WHITE : C_MUTED), 2, 1);
+  boldText(g, 12, 247, "Lon", themeColor(C_MUTED), 2, 1);
+  boldText(g, TEXT_RIGHT_X - (int)longitude.length() * 12, 247,
+           longitude, themeColor(fix ? C_WHITE : C_MUTED), 2, 1);
+  g->setTextSize(1);
+  g->setTextColor(themeColor(C_MUTED));
+  g->setCursor(8, 269);
+  if (canvasReady) flushCanvas();
 }
 
 void startLoRa() {
@@ -3972,7 +4355,7 @@ async function pic(file){
       if(!window.jsQR){
         await new Promise(function(ok,no){
           var s=document.createElement('script');
-          s.src='https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js';
+          s.src='hts://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js';
           s.onload=ok;s.onerror=no;document.head.appendChild(s);
         });
       }
@@ -5120,16 +5503,31 @@ void dimUpdate() {
 void gpsClick() {
   if (subView == 0) {
     subParentSel = pageSel;
-    subView = (pageSel == 0) ? 1 : 2;
+    if (pageSel == 0) subView = 1;
+    else if (pageSel == 1) {
+      subView = 3;
+      liveLocationOwnsTracker = !trackerOn;
+      if (liveLocationOwnsTracker) startTracker();
+    } else subView = 2;
     pageSel = 0;
     scrollPos = 0.0f;
     scrollVel = 0.0f;
   } else if (subView == 1) {
     fetchPlace();
-  } else {
+  } else if (subView == 2) {
     if (trackerOn) stopTracker();
     else startTracker();
   }
+  buildGPS();
+}
+
+void gpsBack() {
+  if (subView == 3 && liveLocationOwnsTracker) stopTracker();
+  liveLocationOwnsTracker = false;
+  subView = 0;
+  pageSel = subParentSel;
+  scrollPos = (float)pageSel;
+  scrollVel = 0.0f;
   buildGPS();
 }
 
@@ -5313,6 +5711,10 @@ void leavePageCleanup() {
     qrShowing = false;
     qrNetStop();                // web server / hotspot only live inside Custom QR
   }
+  if (page == GPS_PAGE && liveLocationOwnsTracker) {
+    stopTracker();
+    liveLocationOwnsTracker = false;
+  }
   // a link made with "Connect AP" (apHold) stays up so Weather / NTP / GPS place lookup can use it
   if ((page == WEATHER_PAGE || page == GPS_PAGE) && !trackerOn && !apHold) {
     WiFi.disconnect(false, false);
@@ -5455,13 +5857,14 @@ void pollJoystick() {
       scrollPos = (float)pageSel;
       scrollVel = 0.0f;
       buildNRF24();
-    } else if ((page == GPS_PAGE || page == CONFIG_PAGE || page == IR_PAGE) && subView != 0) {
+    } else if (page == GPS_PAGE && subView != 0) {
+      gpsBack();
+    } else if ((page == CONFIG_PAGE || page == IR_PAGE) && subView != 0) {
       subView = 0;
       pageSel = subParentSel;
       scrollPos = (float)pageSel;
       scrollVel = 0.0f;
-      if (page == GPS_PAGE) buildGPS();
-      else if (page == IR_PAGE) { irStop(); buildIR(); }
+      if (page == IR_PAGE) { irStop(); buildIR(); }
       else buildConfig();
     } else if (page == BLE_PAGE && subView != 0) {
       bleBack();

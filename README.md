@@ -5,7 +5,7 @@
 ![Platform](https://img.shields.io/badge/platform-ESP32--S3-blue)
 ![Framework](https://img.shields.io/badge/framework-Arduino-00979D)
 ![Display](https://img.shields.io/badge/display-ST7789%20240x280-lightgrey)
-![Firmware](https://img.shields.io/badge/firmware-v2.5-brightgreen)
+![Firmware](https://img.shields.io/badge/firmware-v2.6-brightgreen)
 ![License](https://img.shields.io/badge/license-MIT-yellow)
 
 ---
@@ -30,7 +30,7 @@ It's built as a "multi-tester" / maker's toolkit — equal parts smartwatch, RF 
 ### 📶 Wi-Fi
 - **Wi-Fi Scan** — live AP list with SSID, RSSI, channel, security type, and signal %; tap an entry for full details (BSSID, frequency, hidden-network flag).
 - **Connect AP** — pick a network, enter the password on an on-screen joystick keyboard, and connect. Shows IP, gateway, BSSID, MAC, and includes a one-tap internet connectivity test. Credentials are remembered in flash (NVS) for next time.
-- **Radar** — a passive Wi-Fi probe-request sniffer rendered as a sweeping radar display. Nearby phones/laptops looking for networks show up as blips, distance mapped from signal strength.
+- **Radar** — a passive 2.4 GHz Wi-Fi management-frame sniffer rendered as a sweeping radar display. It hops across channels 1–14, tracks up to 16 nearby devices, and maps moving RSSI to blip distance.
 
 ### 📡 Bluetooth (NimBLE)
 - **BLE Scan** — nearby BLE advertisers with name, MAC, RSSI, and last-seen age.

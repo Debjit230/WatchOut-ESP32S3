@@ -94,7 +94,7 @@ SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 #define NRF_RELEASE_MS   380.0f
 #define NRF_PEAK_FALL    22.0f
 
-#define FW_VERSION "v2.5"
+#define FW_VERSION "v2.6"
 
 // ---------------- PIN MAP ----------------
 #define LCD_MOSI 11
@@ -959,9 +959,11 @@ void renderFace() {
 }
 
 // ======================= WI-FI RADAR =======================
-#define RADAR_MAX 10
+#define RADAR_MAX 16
 struct RadarTarget {
-  uint8_t mac[6]; int rssi; float angle, dist; unsigned long lastSeen; bool active, fresh;
+  uint8_t mac[6]; int rssi, rssiMax; uint16_t hits;
+  uint8_t channel; float angle, dist;
+  unsigned long lastSeen; bool active, fresh;
 };
 RadarTarget radarT[RADAR_MAX];
 portMUX_TYPE radarMux = portMUX_INITIALIZER_UNLOCKED;
@@ -979,7 +981,10 @@ static void radarRegister(const uint8_t *mac, int rssi) {
   if (idx < 0) for (int i = 0; i < RADAR_MAX; i++) if (!radarT[i].active) { idx = i; break; }
   if (idx < 0) { idx = 0; for (int i = 1; i < RADAR_MAX; i++) if (radarT[i].lastSeen < radarT[idx].lastSeen) idx = i; radarT[idx].active = false; }
   memcpy(radarT[idx].mac, mac, 6);
-  radarT[idx].rssi = rssi;
+  radarT[idx].rssi = radarT[idx].active ? (radarT[idx].rssi * 3 + rssi) / 4 : rssi;
+  if (rssi > radarT[idx].rssiMax || !radarT[idx].active) radarT[idx].rssiMax = rssi;
+  radarT[idx].hits = radarT[idx].active ? (uint16_t)(radarT[idx].hits + 1) : 1;
+  radarT[idx].channel = radarChan;
   radarT[idx].lastSeen = now;
   if (!radarT[idx].active) { radarT[idx].angle = (float)random(360) * DEG2RAD; radarT[idx].fresh = true; }
   radarT[idx].active = true;
@@ -992,13 +997,21 @@ static void radarSniffer(void *buf, wifi_promiscuous_pkt_type_t type) {
   const wifi_promiscuous_pkt_t *pkt = (const wifi_promiscuous_pkt_t *)buf;
   if (pkt->rx_ctrl.sig_len < 24) return;
   const uint8_t *p = pkt->payload;
-  if (p[0] != 0x40) return;
+  if ((p[0] & 0x0C) != 0x00) return;
+  if (p[10] == 0 && p[11] == 0 && p[12] == 0 && p[13] == 0 && p[14] == 0 && p[15] == 0) return;
+  if (p[10] == 0xFF && p[11] == 0xFF && p[12] == 0xFF &&
+      p[13] == 0xFF && p[14] == 0xFF && p[15] == 0xFF) return;
   radarRegister(&p[10], pkt->rx_ctrl.rssi);
 }
 
 void radarClear() {
   portENTER_CRITICAL(&radarMux);
-  for (int i = 0; i < RADAR_MAX; i++) radarT[i].active = false;
+  for (int i = 0; i < RADAR_MAX; i++) {
+    radarT[i].active = false;
+    radarT[i].hits = 0;
+    radarT[i].rssi = 0;
+    radarT[i].rssiMax = -100;
+  }
   portEXIT_CRITICAL(&radarMux);
 }
 
@@ -1028,7 +1041,7 @@ void radarStop() {
 void pollRadar() {
   if (!radarOn) return;
   unsigned long now = millis();
-  if (now - radarLastHop >= 180) { radarLastHop = now; radarChan = (radarChan % 13) + 1; esp_wifi_set_channel(radarChan, WIFI_SECOND_CHAN_NONE); }
+  if (now - radarLastHop >= 140) { radarLastHop = now; radarChan = (radarChan % 14) + 1; esp_wifi_set_channel(radarChan, WIFI_SECOND_CHAN_NONE); }
   if (radarBlip) { radarBlip = false; ledFlash(0, 255, 0, 60); }
   if (now - radarLastPrune >= 250) {
     radarLastPrune = now;
@@ -1055,14 +1068,19 @@ void renderRadar() {
   g->fillCircle(cx, cy, 3, base);
   RadarTarget snap[RADAR_MAX];
   portENTER_CRITICAL(&radarMux); memcpy(snap, radarT, sizeof(snap)); portEXIT_CRITICAL(&radarMux);
-  int active = 0, best = -100;
+  int active = 0, best = -100, bestChannel = 0;
   for (int i = 0; i < RADAR_MAX; i++) {
     if (!snap[i].active) continue;
     unsigned long age = now - snap[i].lastSeen;
     if (age > RADAR_TTL_MS) continue;
-    active++; if (snap[i].rssi > best) best = snap[i].rssi;
+    active++;
+    if (snap[i].rssiMax > best) {
+      best = snap[i].rssiMax;
+      bestChannel = snap[i].channel;
+    }
     float t = (float)(snap[i].rssi + 95) / 60.0f;
-    if (t < 0) t = 0; if (t > 1) t = 1;
+    if (t < 0) t = 0;
+    if (t > 1) t = 1;
     float goal = (float)(R - 8) - t * (float)(R - 16);
     float cur = (radarT[i].fresh || radarT[i].dist <= 0.0f) ? goal : radarT[i].dist;
     cur += (goal - cur) * 0.18f;
@@ -1071,14 +1089,16 @@ void renderRadar() {
     int ty = cy + (int)lroundf(sinf(snap[i].angle)*cur);
     int br = 255 - (int)(age * 150UL / RADAR_TTL_MS);
     uint16_t col = dimc(themeColor(rssiColor(snap[i].rssi)), (uint8_t)br);
-    g->fillCircle(tx, ty, 4, col);
+    int size = 4 + ((snap[i].hits > 10) ? 2 : (snap[i].hits > 3));
+    g->fillCircle(tx, ty, size, col);
     if (age < 600) g->drawCircle(tx, ty, 5 + (int)(age / 60), col);
   }
   boldText(g, 12, 8, "RADAR", themeColor(C_CYAN), 2, 1);
   String ch = "CH " + String(radarChan);
   boldText(g, 228 - (int)ch.length()*12, 8, ch, themeColor(C_WHITE), 2, 1);
-  boldText(g, 12, 252, "TGT " + String(active), themeColor(C_WHITE), 2, 1);
-  String rs = active ? String(best) + "dBm" : String("SWEEP");
+  String pk = "PKT " + String(radarPkts);
+  boldText(g, 12, 252, pk, themeColor(C_WHITE), 2, 1);
+  String rs = active ? String(best) + "dBm C" + String(bestChannel) : String("SWEEP");
   boldText(g, 228 - (int)rs.length()*12, 252, rs, themeColor(active ? rssiColor(best) : C_MUTED), 2, 1);
   flushCanvas();
 }

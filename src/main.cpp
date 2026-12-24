@@ -24,7 +24,6 @@
 #include "soc/rtc_cntl_reg.h"
 #include "esp_mac.h"
 #include "mbedtls/aes.h"
-#include "ble_spam.h"
 
 // ===== DEAUTH =====
 #include "deauth.h"
@@ -2045,9 +2044,8 @@ bool bleKeyPending = false;
 unsigned long bleKeyReleaseAt = 0;
 int bleFirstKeyRow = -1;
 
-c// Keep the original 3 items and add a 4th entry pointing to the BLE Spam submenu
-const char *BLE_MENU_ITEMS[] = {"BLE Scan", "BLE Radar", "Media Cmd", "BLE Spam"};
-const int BLE_MENU_COUNT = 4;
+const char *BLE_MENU_ITEMS[] = {"BLE Scan", "BLE Radar", "Media Cmd"};
+const int BLE_MENU_COUNT = 3;
 
 #define BLE_ACT_NONE    0
 #define BLE_ACT_STOP    1
@@ -2424,6 +2422,7 @@ static void bleAddActRow(int act, const char *label, uint16_t col, const char *r
   if ((act & BLE_ACT_KEY) && bleFirstKeyRow < 0) bleFirstKeyRow = lineCount;
   addLine(label, right, col, col);
 }
+
 
 void buildBle() {
   startLines();

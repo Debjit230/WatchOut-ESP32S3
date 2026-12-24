@@ -34,6 +34,7 @@ It's built as a "multi-tester" / maker's toolkit — equal parts smartwatch, RF 
 
 ### 📡 Bluetooth (NimBLE)
 - **BLE Scan** — nearby BLE advertisers with name, MAC, RSSI, and last-seen age.
+- **BLE Radar** — passive live scan that plots nearby advertisers by RSSI strength; dot placement is illustrative and does not indicate direction or distance. Click to pause/resume.
 - **Media Cmd** — turns the device into a **BLE HID remote** (consumer-control + keyboard profile): Play/Pause, Volume ±, Next/Prev, Mute, Stop, and a Volume-Up-mapped **camera shutter** button for remote phone photos. Includes bonding management (Unpair all).
 
 ### 🛰️ GPS
@@ -68,7 +69,7 @@ It's built as a "multi-tester" / maker's toolkit — equal parts smartwatch, RF 
 - A PIN/keyboard-gated vault screen for storing short secrets locally on the device.
 
 ### ⚙️ Settings
-- **Display** — 5-step brightness, screen orientation (flip), auto-dim timeout, light/dark theme.
+- **Display** — 5-step brightness, screen orientation (Normal, Right, Flip, and Left), auto-dim timeout, light/dark theme.
 - **LED Matrix** — the status RGB LED: Off / Auto (reacts to whatever page you're on) / Solid / Rainbow / Blink / Breathe / Multi-color Blink / Multi-color Breathe, with adjustable color, speed, and brightness.
 - **System** — live diagnostics: radio states, GPS fix, free heap/PSRAM, uptime.
 - **About** — chip model, core count & clock speed, flash/PSRAM size, SDK version, MAC address, and a summary of the attached peripherals.
@@ -174,6 +175,7 @@ Main Menu
 │  └─ Radar
 ├─ Bluetooth
 │  ├─ BLE Scan
+│  ├─ BLE Radar
 │  └─ Media Cmd            (BLE HID remote)
 ├─ GPS
 │  ├─ Position             (+ Place lookup)
@@ -245,7 +247,7 @@ All of the following live in the `USER SETTINGS` block at the top of the sketch:
 
 ## ⚠️ Legal & responsible use
 
-This project includes radio-monitoring features (Wi-Fi scanning/sniffing, BLE scanning, a 2.4 GHz spectrum analyzer with automatic device identification). These are intended for **learning about RF/network behavior and testing your own devices and networks**. Passive Wi-Fi scanning and probe-request monitoring may be regulated differently depending on your country — check your local laws before using the Radar or spectrum features in public or on networks/devices you don't own or have explicit permission to observe. The BLE HID remote emulates a standard input device and is intended for controlling your own paired devices.
+This project includes radio-monitoring features (Wi-Fi scanning/sniffing, BLE scanning, a 2.4 GHz spectrum analyzer with automatic device identification). These are intended for **learning about RF/network behavior and testing your own devices and networks**. Passive Wi-Fi scanning and probe-request monitoring may be regulated differently depending on your country — check your local laws before using the Radar or spectrum features in public or on networks/devices you don't own or have explicit permission to observe. BLE Radar passively displays advertisement signal strength; it does not determine device direction or exact location. The BLE HID remote emulates a standard input device and is intended for controlling your own paired devices.
 
 ---
 

@@ -24,6 +24,7 @@
 #include "soc/rtc_cntl_reg.h"
 #include "esp_mac.h"
 #include "mbedtls/aes.h"
+#include "ble_spam.h"
 
 // ===== DEAUTH =====
 #include "deauth.h"
@@ -158,14 +159,75 @@ unsigned long nrfJamTimer = 0;
 const uint32_t NRF_JAM_INTERVAL_MS = 10;
 const uint64_t NRF_JAM_PIPE_ADDR = 0xE7E7E7E7E7ULL;
 
-GFXcanvas16 *canvas = nullptr;
+class FrameCanvas16 : public GFXcanvas16 {
+public:
+  FrameCanvas16(uint16_t w, uint16_t h) : GFXcanvas16(w, h, false) {
+    size_t bytes = (size_t)w * h * sizeof(uint16_t);
+    buffer = (uint16_t *)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buffer) buffer = (uint16_t *)heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    buffer_owned = false;
+    if (buffer) memset(buffer, 0, bytes);
+    else WIDTH = HEIGHT = _width = _height = 0;
+  }
+
+  ~FrameCanvas16() {
+    if (buffer) heap_caps_free(buffer);
+  }
+
+  bool ready() const { return buffer != nullptr; }
+};
+
+FrameCanvas16 *canvas = nullptr;
 bool canvasReady = false;
+uint16_t bgColor();
+
+// ===== 4-WAY ORIENTATION (0 / 90 / 180 / 270) =====
+// Every drawX() function keeps drawing into the fixed 240x280 canvas.
+// flushCanvas() applies the selected orientation while keeping the canvas layout fixed.
+int oriIdx = 0;
+const int ORI_COUNT = 4;
+const char *ORI_NAMES[] = {"Normal", "Right", "Flip", "Left"};
+
+int displayOrientationIndex() {
+  return oriIdx;
+}
+
+Adafruit_GFX *orientationGraphics() {
+  return canvasReady ? (Adafruit_GFX *)canvas : (Adafruit_GFX *)&lcd;
+}
 
 void flushCanvas() {
   if (!canvasReady) return;
   lcd.startWrite();
-  lcd.setAddrWindow(0, 0, 240, 280);
-  lcd.writePixels(canvas->getBuffer(), 240UL * 280UL, true, false);
+
+  int displayOriIdx = displayOrientationIndex();
+  if (displayOriIdx == 1 || displayOriIdx == 3) {
+    const int W = 240, H = 280; // canvas is always drawn in this layout
+    const uint16_t *src = canvas->getBuffer();
+    const int contentH = 206; // keep the full rotated canvas visible without stretching
+    const int top = (H - contentH) / 2;
+    uint16_t row[W];
+    for (int y = 0; y < H; y++) {
+      if (y < top || y >= top + contentH) {
+        for (int x = 0; x < W; x++) row[x] = bgColor();
+      } else {
+        int sourceY = ((y - top) * (W - 1) + (contentH - 1) / 2) / (contentH - 1);
+        for (int x = 0; x < W; x++) {
+          int sourceX = (x * (H - 1) + (W - 1) / 2) / (W - 1);
+          size_t source = displayOriIdx == 1
+                            ? (size_t)(H - 1 - sourceX) * W + sourceY
+                            : (size_t)sourceX * W + (W - 1 - sourceY);
+          row[x] = src[source];
+        }
+      }
+      lcd.setAddrWindow(0, y, W, 1);
+      lcd.writePixels(row, W, true, false);
+    }
+  } else {
+    lcd.setAddrWindow(0, 0, 240, 280);
+    lcd.writePixels(canvas->getBuffer(), 240UL * 280UL, true, false);
+  }
+
   lcd.endWrite();
 }
 
@@ -236,6 +298,7 @@ void buildNRF24();
 void renderNRFSpectrum();
 void renderGPSLiveLocation();
 void renderWeatherScreen();
+void renderBLERadar();
 void gpsMapUpdate();
 void buildWifi();
 void kbPress();
@@ -298,15 +361,33 @@ const uint8_t brightLevels[] = {40, 90, 150, 220, 255};
 const int BRIGHT_COUNT = 5;
 int configSelection = 3;
 
-int oriIdx = 0;
 int dimIdx = 3;
 const uint16_t DIM_SECS[] = {0, 15, 30, 60, 120, 300};
 const char *DIM_NAMES[]   = {"Off", "15 sec", "30 sec", "1 min", "2 min", "5 min"};
 const int DIM_COUNT = 6;
 const uint8_t DIM_LEVEL = 8;
-const char *ORI_NAMES[] = {"Normal", "Flip"};
 bool dimmed = false;
 unsigned long lastActivity = 0;
+
+void applyOrientation() {
+  // Index into Adafruit_ST7789's setRotation(): adjust if mirrored on your panel.
+  static const uint8_t ROT_TABLE[4] = {2, 2, 0, 2}; // UI rotation is software-rendered for Right/Left
+  lcd.setRotation(ROT_TABLE[oriIdx]);
+  lastDraw = 0;
+  uiDirty = true;
+}
+
+void applyOrientationToJoystick(int rawX, int rawY, int &outX, int &outY) {
+  int cx = rawX - 2048, cy = rawY - 2048, nx, ny;
+  switch (oriIdx) {
+    case 1: nx = -cy; ny =  cx; break;  // 90 CW
+    case 2: nx = -cx; ny = -cy; break;  // 180
+    case 3: nx =  cy; ny = -cx; break;  // 270 CW
+    default: nx = cx; ny = cy; break;   // 0
+  }
+  outX = constrain(nx + 2048, 0, 4095);
+  outY = constrain(ny + 2048, 0, 4095);
+}
 
 float blCur = 220.0f;
 uint8_t blTarget = 220;
@@ -356,6 +437,7 @@ String qrCustomText = "";
 inline bool kbWifi() { return page == WIFI_PAGE && subView == 2 && apStage == 1; }
 inline bool kbActive() { return (page == LORA_PAGE && subView == 4) || kbWifi() || vaultKbActive(); }
 inline bool radarActive() { return page == WIFI_PAGE && subView == 3 && radarOn; }
+inline bool bleRadarActive() { return page == BLE_PAGE && subView == 3; }
 // ===== DEAUTH =====
 inline bool deauthActive() { return page == WIFI_PAGE && subView == 4; }
 inline bool evilPortalActive()     { return page == WIFI_PAGE && subView == 5; }
@@ -693,7 +775,7 @@ void drawScrollBar(Adafruit_GFX *g, float frac, int thumbH) {
 }
 
 void renderMenu() {
-  Adafruit_GFX *g = canvasReady ? (Adafruit_GFX *)canvas : (Adafruit_GFX *)&lcd;
+  Adafruit_GFX *g = orientationGraphics();
   g->fillScreen(bgColor());
   for (int i = 0; i < MENU_COUNT; i++) drawAppRow(g, i, scrollPos);
   drawScrollBar(g, scrollPos / (float)(MENU_COUNT - 1), 44);
@@ -752,7 +834,7 @@ void drawLineRow(Adafruit_GFX *g, int i, float scroll) {
 }
 
 void renderPage() {
-  Adafruit_GFX *g = canvasReady ? (Adafruit_GFX *)canvas : (Adafruit_GFX *)&lcd;
+  Adafruit_GFX *g = orientationGraphics();
   g->fillScreen(bgColor());
   for (int i = 0; i < lineCount; i++) drawLineRow(g, i, scrollPos);
   if (lineCount > 6) {
@@ -931,7 +1013,7 @@ void faceUpdate() {
 }
 
 void renderFace() {
-  Adafruit_GFX *g = canvasReady ? (Adafruit_GFX *)canvas : (Adafruit_GFX *)&lcd;
+  Adafruit_GFX *g = orientationGraphics();
   g->fillScreen(0x0000);
   const uint16_t cPink = rgb565(246, 143, 170), cBlue = rgb565(134, 176, 236),
                  cWhite = rgb565(236, 236, 242), cPurple = rgb565(196, 134, 236),
@@ -1061,7 +1143,7 @@ void pollRadar() {
 }
 
 void renderRadar() {
-  Adafruit_GFX *g = canvasReady ? (Adafruit_GFX *)canvas : (Adafruit_GFX *)&lcd;
+  Adafruit_GFX *g = orientationGraphics();
   g->fillScreen(bgColor());
   if (radarListMode) {
     unsigned long now = millis();
@@ -1171,7 +1253,7 @@ void renderRadar() {
 
 // ===== DEAUTH — renderDeauth =====
 void renderDeauth() {
-  Adafruit_GFX *g = canvasReady ? (Adafruit_GFX *)canvas : (Adafruit_GFX *)&lcd;
+  Adafruit_GFX *g = orientationGraphics();
   g->fillScreen(bgColor());
   for (int i = 0; i < lineCount; i++) drawLineRow(g, i, scrollPos);
   if (lineCount > 6) {
@@ -1205,7 +1287,7 @@ void buildEvilPortal() {
   finishLines();
 }
 void renderEvilPortal() {
-  Adafruit_GFX* g = canvasReady ? (Adafruit_GFX*)canvas : (Adafruit_GFX*)&lcd;
+  Adafruit_GFX* g = orientationGraphics();
   g->fillScreen(bgColor());
   for (int i = 0; i < lineCount; i++) drawLineRow(g, i, scrollPos);
   flushCanvas();
@@ -1234,7 +1316,7 @@ void buildSniffer() {
   finishLines();
 }
 void renderSniffer() {
-  Adafruit_GFX* g = canvasReady ? (Adafruit_GFX*)canvas : (Adafruit_GFX*)&lcd;
+  Adafruit_GFX* g = orientationGraphics();
   g->fillScreen(bgColor());
   for (int i = 0; i < lineCount; i++) drawLineRow(g, i, scrollPos);
   flushCanvas();
@@ -1257,7 +1339,7 @@ void buildChannelAnalyzer() {
   finishLines();
 }
 void renderChannelAnalyzer() {
-  Adafruit_GFX* g = canvasReady ? (Adafruit_GFX*)canvas : (Adafruit_GFX*)&lcd;
+  Adafruit_GFX* g = orientationGraphics();
   g->fillScreen(bgColor());
   if (!channelAnalyzerIsRunning()) {
     for (int i = 0; i < lineCount; i++) drawLineRow(g, i, scrollPos);
@@ -1304,7 +1386,7 @@ void buildJamDetect() {
   finishLines();
 }
 void renderJamDetect() {
-  Adafruit_GFX* g = canvasReady ? (Adafruit_GFX*)canvas : (Adafruit_GFX*)&lcd;
+  Adafruit_GFX* g = orientationGraphics();
   g->fillScreen(bgColor());
   for (int i = 0; i < lineCount; i++) drawLineRow(g, i, scrollPos);
   flushCanvas();
@@ -1333,7 +1415,7 @@ void buildBeaconSpam() {
 }
 
 void renderBeaconSpam() {
-  Adafruit_GFX* g = canvasReady ? (Adafruit_GFX*)canvas : (Adafruit_GFX*)&lcd;
+  Adafruit_GFX* g = orientationGraphics();
   g->fillScreen(bgColor());
   for (int i = 0; i < lineCount; i++) drawLineRow(g, i, scrollPos);
   flushCanvas();
@@ -1345,6 +1427,7 @@ void renderUI() {
   else if (page == FACE_PAGE) renderFace();
   else if (kbActive()) renderKeyboard();
   else if (radarActive()) renderRadar();
+  else if (bleRadarActive()) renderBLERadar();
   // ===== DEAUTH =====
   else if (deauthActive()) renderDeauth();
   // ==================
@@ -1394,7 +1477,7 @@ void animateUI() {
     uiDirty = true;
   }
   if (introP < 1.0f) { introP += dt / INTRO_SECS; if (introP > 1.0f) introP = 1.0f; uiDirty = true; }
-    if (radarActive()) uiDirty = true;
+    if (radarActive() || bleRadarActive()) uiDirty = true;
   // ===== NEW WIFI MODES: live refresh =====
   if (evilPortalActive() && evilPortalIsRunning()) uiDirty = true;
   if (snifferActive() && snifferIsRunning()) uiDirty = true;
@@ -1935,6 +2018,18 @@ bool wifiLongClick() {
 NimBLEAdvertising *bleAdv = nullptr;
 bool bleNimReady = false;
 bool bleScanBusy = false;
+#define BLE_RADAR_MAX 20
+const unsigned long BLE_RADAR_TTL_MS = 10000;
+struct BLERadarEntry {
+  char address[18];
+  int rssi;
+  unsigned long lastSeen;
+  bool active;
+};
+BLERadarEntry bleRadarEntries[BLE_RADAR_MAX] = {};
+portMUX_TYPE bleRadarMux = portMUX_INITIALIZER_UNLOCKED;
+volatile bool bleRadarOn = false;
+String bleRadarMessage = "";
 
 // ---- media cmd (BLE HID) ----
 NimBLEServer *bleServer = nullptr;
@@ -1950,8 +2045,9 @@ bool bleKeyPending = false;
 unsigned long bleKeyReleaseAt = 0;
 int bleFirstKeyRow = -1;
 
-const char *BLE_MENU_ITEMS[] = {"BLE Scan", "Media Cmd"};
-const int BLE_MENU_COUNT = 2;
+c// Keep the original 3 items and add a 4th entry pointing to the BLE Spam submenu
+const char *BLE_MENU_ITEMS[] = {"BLE Scan", "BLE Radar", "Media Cmd", "BLE Spam"};
+const int BLE_MENU_COUNT = 4;
 
 #define BLE_ACT_NONE    0
 #define BLE_ACT_STOP    1
@@ -1980,6 +2076,100 @@ bool bleEnsureInit() {
   bleAdv->setMaxInterval(160);
   bleNimReady = true;
   return true;
+}
+
+void bleRadarStop();
+
+void bleRadarClear() {
+  portENTER_CRITICAL(&bleRadarMux);
+  memset(bleRadarEntries, 0, sizeof(bleRadarEntries));
+  portEXIT_CRITICAL(&bleRadarMux);
+}
+
+void bleRadarRecord(const NimBLEAdvertisedDevice *device) {
+  std::string address = device->getAddress().toString();
+  unsigned long now = millis();
+  int rssi = device->getRSSI();
+
+  portENTER_CRITICAL(&bleRadarMux);
+  int idx = -1;
+  for (int i = 0; i < BLE_RADAR_MAX; i++) {
+    if (bleRadarEntries[i].active && address == bleRadarEntries[i].address) {
+      idx = i;
+      break;
+    }
+  }
+  if (idx < 0) {
+    for (int i = 0; i < BLE_RADAR_MAX; i++) {
+      if (!bleRadarEntries[i].active ||
+          now - bleRadarEntries[i].lastSeen > BLE_RADAR_TTL_MS) {
+        idx = i;
+        break;
+      }
+    }
+  }
+  if (idx < 0) {
+    idx = 0;
+    for (int i = 1; i < BLE_RADAR_MAX; i++) {
+      if (bleRadarEntries[i].lastSeen < bleRadarEntries[idx].lastSeen) idx = i;
+    }
+  }
+
+  BLERadarEntry &entry = bleRadarEntries[idx];
+  bool wasActive = entry.active && address == entry.address;
+  snprintf(entry.address, sizeof(entry.address), "%s", address.c_str());
+  entry.rssi = wasActive ? (entry.rssi * 3 + rssi) / 4 : rssi;
+  entry.lastSeen = now;
+  entry.active = true;
+  portEXIT_CRITICAL(&bleRadarMux);
+}
+
+class BLERadarScanCallbacks : public NimBLEScanCallbacks {
+  void onResult(const NimBLEAdvertisedDevice *advertisedDevice) override {
+    if (bleRadarOn) bleRadarRecord(advertisedDevice);
+  }
+};
+static BLERadarScanCallbacks bleRadarScanCallbacks;
+
+bool bleRadarStart() {
+  if (!bleEnsureInit()) {
+    bleRadarMessage = "BLE init failed";
+    return false;
+  }
+  NimBLEScan *scan = NimBLEDevice::getScan();
+  if (!scan) {
+    bleRadarMessage = "BLE scan unavailable";
+    return false;
+  }
+  if (scan->isScanning()) scan->stop();
+  bleRadarClear();
+  scan->setScanCallbacks(&bleRadarScanCallbacks, true);
+  scan->setActiveScan(false);
+  scan->setInterval(100);
+  scan->setWindow(80);
+  scan->setMaxResults(0);
+  bleRadarOn = true;
+  if (!scan->start(0, false, true)) {
+    bleRadarOn = false;
+    scan->setScanCallbacks(nullptr, false);
+    scan->setMaxResults(MAX_BLE_ENTRIES);
+    bleRadarMessage = "Scan start failed";
+    return false;
+  }
+  bleRadarMessage = "";
+  return true;
+}
+
+void bleRadarStop() {
+  if (!bleRadarOn) return;
+  bleRadarOn = false;
+  NimBLEScan *scan = NimBLEDevice::getScan();
+  if (scan) {
+    if (scan->isScanning()) scan->stop();
+    scan->setScanCallbacks(nullptr, false);
+    scan->setMaxResults(MAX_BLE_ENTRIES);
+  }
+  bleRadarMessage = "";
 }
 
 void bleAdvStopNow() {
@@ -2016,6 +2206,7 @@ void bleStopTx() {
 }
 
 void bleStopAll() {
+  bleRadarStop();
   if (!bleNimReady) return;
   bleStopTx();
 }
@@ -2125,6 +2316,7 @@ void bleMediaStart() {
 }
 
 void startBLEScan() {
+  bleRadarStop();
   if (!bleEnsureInit()) {
     startLines();
     addLine("BLE init failed", "", C_RED, C_RED);
@@ -2133,6 +2325,15 @@ void startBLEScan() {
   }
   bleScanBusy = true;
   NimBLEScan *scan = NimBLEDevice::getScan();
+  if (!scan) {
+    bleScanBusy = false;
+    startLines();
+    addLine("BLE scan unavailable", "", C_RED, C_RED);
+    finishLines();
+    return;
+  }
+  scan->setScanCallbacks(nullptr, false);
+  scan->setMaxResults(MAX_BLE_ENTRIES);
   scan->setActiveScan(true);
   scan->setInterval(100);
   scan->setWindow(80);
@@ -2258,10 +2459,12 @@ void buildBle() {
       }
       break;
     }
+    case 3:
+      break;
     default:
       for (int i = 0; i < BLE_MENU_COUNT; i++) {
         String st = "";
-        if (i == 1 && bleHidOn) st = bleHidConnected ? "LINK" : "ADV";
+        if (i == 2 && bleHidOn) st = bleHidConnected ? "LINK" : "ADV";
         addLine(BLE_MENU_ITEMS[i], st, C_WHITE, st.length() ? C_GREEN : C_WHITE);
       }
       break;
@@ -2274,18 +2477,21 @@ void bleClick() {
     case 0:
       if (pageSel < BLE_MENU_COUNT) {
         subParentSel = pageSel;
-        subView = pageSel == 0 ? 1 : 2;
+        subView = pageSel == 0 ? 1 : (pageSel == 1 ? 3 : 2);
         pageSel = 0;
         scrollPos = 0.0f;
         scrollVel = 0.0f;
         if (subView == 1) bleDoScan();
-        else {
+        else if (subView == 2) {
           bleMediaStart();
           buildBle();
           if (bleFirstKeyRow > 0) {
             pageSel = bleFirstKeyRow;
             scrollPos = (float)pageSel;
           }
+        } else {
+          bleRadarStart();
+          uiDirty = true;
         }
       }
       break;
@@ -2330,6 +2536,11 @@ void bleClick() {
       }
       break;
     }
+    case 3:
+      if (bleRadarOn) bleRadarStop();
+      else bleRadarStart();
+      uiDirty = true;
+      break;
   }
   buildBle();
 }
@@ -2344,6 +2555,7 @@ void bleBack() {
     return;
   }
   if (subView != 0) {
+    bleRadarStop();
     bleStopTx();
     subView = 0;
     pageSel = subParentSel;
@@ -2374,6 +2586,73 @@ void pollBle() {
     if (page == BLE_PAGE) lastDraw = 0;
   }
 }
+
+void renderBLERadar() {
+  Adafruit_GFX *g = orientationGraphics();
+  g->fillScreen(bgColor());
+
+  const int cx = 120, cy = 138, radius = 92;
+  uint16_t base = themeColor(C_GREEN);
+  uint16_t ring = dimc(base, 85);
+  g->drawCircle(cx, cy, radius / 3, ring);
+  g->drawCircle(cx, cy, (radius * 2) / 3, ring);
+  g->drawCircle(cx, cy, radius, ring);
+  g->drawFastHLine(cx - radius, cy, radius * 2 + 1, ring);
+  g->drawFastVLine(cx, cy - radius, radius * 2 + 1, ring);
+
+  unsigned long now = millis();
+  float sweep = (float)(now % 2400UL) / 2400.0f * 6.2831853f;
+  if (bleRadarOn) {
+    for (int k = 10; k >= 0; k--) {
+      float angle = sweep - k * 0.06f;
+      uint8_t brightness = (uint8_t)(255 - k * 21);
+      g->drawLine(cx, cy, cx + (int)lroundf(cosf(angle) * radius),
+                  cy + (int)lroundf(sinf(angle) * radius), dimc(base, brightness));
+    }
+  }
+  g->fillCircle(cx, cy, 3, base);
+
+  BLERadarEntry snapshot[BLE_RADAR_MAX];
+  portENTER_CRITICAL(&bleRadarMux);
+  memcpy(snapshot, bleRadarEntries, sizeof(snapshot));
+  portEXIT_CRITICAL(&bleRadarMux);
+
+  int active = 0;
+  int strongest = -127;
+  for (int i = 0; i < BLE_RADAR_MAX; i++) {
+    const BLERadarEntry &entry = snapshot[i];
+    if (!entry.active) continue;
+    unsigned long age = now - entry.lastSeen;
+    if (age > BLE_RADAR_TTL_MS) continue;
+    active++;
+    if (entry.rssi > strongest) strongest = entry.rssi;
+
+    uint32_t hash = 2166136261u;
+    for (const char *p = entry.address; *p; p++) hash = (hash ^ (uint8_t)*p) * 16777619u;
+    float angle = (float)(hash % 360u) * DEG2RAD;
+    float strength = (float)(entry.rssi + 100) / 65.0f;
+    if (strength < 0.0f) strength = 0.0f;
+    if (strength > 1.0f) strength = 1.0f;
+    float distance = (float)(radius - 10) - strength * (float)(radius - 34);
+    int x = cx + (int)lroundf(cosf(angle) * distance);
+    int y = cy + (int)lroundf(sinf(angle) * distance);
+    int brightness = 255 - (int)(age * 140UL / BLE_RADAR_TTL_MS);
+    uint16_t color = dimc(themeColor(rssiColor(entry.rssi)), (uint8_t)brightness);
+    g->fillCircle(x, y, 4, color);
+    if (age < 600) g->drawCircle(x, y, 5 + (int)(age / 60), color);
+  }
+
+  boldText(g, 12, 8, "BLE RADAR", themeColor(C_CYAN), 2, 1);
+  String count = String(active) + " DEV";
+  boldText(g, 228 - (int)count.length() * 12, 8, count, themeColor(C_WHITE), 2, 1);
+  if (!bleRadarOn) boldText(g, 12, 252, "PAUSED", themeColor(C_YELLOW), 1, 0);
+  String status = active ? String(strongest) + " dBm" : (bleRadarOn ? "SEARCHING" : "");
+  boldText(g, 228 - (int)status.length() * 6, 252, status, themeColor(C_YELLOW), 1, 0);
+  if (bleRadarMessage.length() && !bleRadarOn)
+    boldText(g, 12, 194, bleRadarMessage, themeColor(C_YELLOW), 1, 0);
+  flushCanvas();
+}
+
 int placeState = 0;
 int placeHttp = 0;
 String placeName = "";
@@ -2912,7 +3191,7 @@ void gpsMapRecordTrail() {
 }
 
 void renderGPSLiveLocation() {
-  Adafruit_GFX *g = canvasReady ? (Adafruit_GFX *)canvas : (Adafruit_GFX *)&lcd;
+  Adafruit_GFX *g = orientationGraphics();
   const int mapWidth = 240;
   const int mapHeight = GPS_MAP_HEIGHT;
   bool fix = gps.location.isValid() && gps.location.age() < 5000;
@@ -3621,7 +3900,7 @@ static uint16_t nrfDevColor(uint8_t t) {
 }
 
 void renderNRFSpectrum() {
-  Adafruit_GFX *g = canvasReady ? (Adafruit_GFX *)canvas : (Adafruit_GFX *)&lcd;
+  Adafruit_GFX *g = orientationGraphics();
   g->fillScreen(bgColor());
 
   static const char *VIEW_NAMES[] = {"BARS", "FALL", "WIFI", "DEVS"};
@@ -4275,7 +4554,7 @@ void kbPress() {
 }
 
 void renderKeyboard() {
-  Adafruit_GFX *g = canvasReady ? (Adafruit_GFX *)canvas : (Adafruit_GFX *)&lcd;
+  Adafruit_GFX *g = orientationGraphics();
   g->fillScreen(bgColor());
 
   const bool w = kbWifi();
@@ -4896,7 +5175,7 @@ String qrCurrentText(String &title) {
 }
 
 void renderQR() {
-  Adafruit_GFX *g = canvasReady ? (Adafruit_GFX *)canvas : (Adafruit_GFX *)&lcd;
+  Adafruit_GFX *g = orientationGraphics();
   String title;
   String text = qrCurrentText(title);
   if (text != qrCachedText) {
@@ -4922,7 +5201,8 @@ void renderQR() {
     if (oy < 0) oy = 0;
     for (int y = 0; y < n; y++) {
       for (int x = 0; x < n; x++) {
-        if (qrcode_getModule(&qrCode, x, y)) g->fillRect(ox + x * scale, oy + y * scale, scale, scale, 0x0000);
+        if (qrcode_getModule(&qrCode, x, y))
+          g->fillRect(ox + x * scale, oy + y * scale, scale, scale, 0x0000);
       }
     }
   }
@@ -5451,7 +5731,7 @@ static void wxDrawCloud(Adafruit_GFX *g, int x, int y, int scale, uint16_t color
 }
 
 void renderWeatherScreen() {
-  Adafruit_GFX *g = canvasReady ? (Adafruit_GFX *)canvas : (Adafruit_GFX *)&lcd;
+  Adafruit_GFX *g = orientationGraphics();
   unsigned long now = millis();
   int hour = 12, minute = 0, year, month, day, second, weekday;
   bool haveTime = getLocalDateTime(year, month, day, hour, minute, second, weekday);
@@ -5951,7 +6231,7 @@ void loadSettings() {
 
   if (qrCustomText.length() > QR_MAX_TEXT) qrCustomText = qrCustomText.substring(0, QR_MAX_TEXT);
   if (configSelection < 0 || configSelection >= BRIGHT_COUNT) configSelection = 3;
-  if (oriIdx < 0 || oriIdx > 1) oriIdx = 0;
+  if (oriIdx < 0 || oriIdx >= ORI_COUNT) oriIdx = 0;
   if (dimIdx < 0 || dimIdx >= DIM_COUNT) dimIdx = 3;
   if (ledMode >= LED_MODE_COUNT) ledMode = LED_AUTO;
   if (ledColorIdx < 0 || ledColorIdx >= LED_COLOR_COUNT) ledColorIdx = 1;
@@ -6143,8 +6423,8 @@ void configClick() {
         blTarget = screenBrightness;               // fades to the new level
         break;
       case 1:
-        oriIdx = (oriIdx + 1) % 2;
-        lcd.setRotation(oriIdx == 0 ? 2 : 0);
+        oriIdx = (oriIdx + 1) % ORI_COUNT;
+        applyOrientation();
         break;
       case 2: dimIdx = (dimIdx + 1) % DIM_COUNT; break;
       case 3: lightMode = !lightMode; break;
@@ -6298,7 +6578,9 @@ void pollJoystick() {
   int rx, ry;
 
   if (joyReadRaw(rx, ry)) {
-    joyX = rx; joyY = ry;
+    int ox, oy;
+    applyOrientationToJoystick(rx, ry, ox, oy);
+    joyX = ox; joyY = oy;
     joyLastGood = now;
   } else if (now - joyLastGood > 120) {
     joyX = 2048; joyY = 2048;
@@ -6474,12 +6756,12 @@ void setup() {
 
   SPI.begin(LCD_SCLK, LCD_MISO, LCD_MOSI, LCD_CS);
   lcd.init(240, 280);
-  lcd.setRotation(oriIdx == 0 ? 2 : 0);
+  applyOrientation();
   lcd.setSPISpeed(LCD_SPI_HZ);
   lcd.fillScreen(ST77XX_BLACK);
 
-  canvas = new GFXcanvas16(240, 280);
-  canvasReady = (canvas != nullptr && canvas->getBuffer() != nullptr);
+  canvas = new FrameCanvas16(240, 280);
+  canvasReady = (canvas != nullptr && canvas->ready());
 
   Serial.printf("Canvas buffer: %s\n", canvasReady ? "OK" : "FAILED (drawing directly)");
 

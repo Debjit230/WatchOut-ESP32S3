@@ -22,6 +22,8 @@
 #include "esp_heap_caps.h"
 #include "soc/soc.h"
 #include "soc/rtc_cntl_reg.h"
+#include "esp_mac.h"
+#include "mbedtls/aes.h"
 
 // ===== DEAUTH =====
 #include "deauth.h"
@@ -116,7 +118,7 @@ SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 #define LORA_CS   10
 #define LORA_RST  9
 #define LORA_DIO0 8
-#define LORA_FREQ 433E6
+#define LORA_FREQ 433875000UL
 
 #define NRF24_CE  21
 #define NRF24_CSN 47
@@ -233,6 +235,7 @@ bool nrfLongClick();
 void buildNRF24();
 void renderNRFSpectrum();
 void renderGPSLiveLocation();
+void renderWeatherScreen();
 void gpsMapUpdate();
 void buildWifi();
 void kbPress();
@@ -416,6 +419,9 @@ int loraRSSI = 0;
 String loraMessage = "Waiting for packet";
 uint32_t loraTx = 0;
 float loraSNR = 0;
+uint32_t loraNodeId = 0;
+uint32_t loraPacketId = 1;
+uint8_t loraChannelHash = 0;
 
 #define LORA_MAX_TEXT 200
 #define SAVED_MAX 10
@@ -972,6 +978,7 @@ volatile bool radarBlip = false;
 uint8_t radarChan = 1;
 unsigned long radarLastHop = 0, radarLastPrune = 0;
 const unsigned long RADAR_TTL_MS = 6000;
+bool radarListMode = false;
 
 static void radarRegister(const uint8_t *mac, int rssi) {
   unsigned long now = millis();
@@ -1019,6 +1026,7 @@ bool radarStart() {
   if (trackerOn) return false;
   if (wifiStarted) { WiFi.scanDelete(); wifiStarted = false; }
   apState = 0; apHold = false;
+  radarListMode = false;
   WiFi.persistent(false); WiFi.mode(WIFI_STA); WiFi.setAutoReconnect(false);
   WiFi.disconnect(false, false);
   radarClear(); radarPkts = 0; radarBlip = false; radarChan = 1; radarLastHop = millis();
@@ -1036,6 +1044,7 @@ void radarStop() {
   if (!radarOn) return;
   esp_wifi_set_promiscuous(false);
   radarOn = false;
+  radarListMode = false;
 }
 
 void pollRadar() {
@@ -1054,6 +1063,63 @@ void pollRadar() {
 void renderRadar() {
   Adafruit_GFX *g = canvasReady ? (Adafruit_GFX *)canvas : (Adafruit_GFX *)&lcd;
   g->fillScreen(bgColor());
+  if (radarListMode) {
+    unsigned long now = millis();
+    RadarTarget sorted[RADAR_MAX];
+    int active = 0;
+    portENTER_CRITICAL(&radarMux);
+    memcpy(sorted, radarT, sizeof(sorted));
+    portEXIT_CRITICAL(&radarMux);
+    for (int i = 0; i < RADAR_MAX; i++) {
+      if (!sorted[i].active || now - sorted[i].lastSeen > RADAR_TTL_MS) continue;
+      sorted[active++] = sorted[i];
+    }
+    for (int i = 1; i < active; i++) {
+      RadarTarget t = sorted[i];
+      int j = i - 1;
+      while (j >= 0 && sorted[j].rssi < t.rssi) {
+        sorted[j + 1] = sorted[j];
+        j--;
+      }
+      sorted[j + 1] = t;
+    }
+
+    lineCount = active;
+    if (active == 0) pageSel = 0;
+    else if (pageSel >= active) pageSel = active - 1;
+    const int visibleRows = 9;
+    int start = 0;
+    if (active > visibleRows) start = (pageSel > visibleRows - 1) ? pageSel - (visibleRows - 1) : 0;
+    if (start > active - visibleRows) start = active - visibleRows;
+
+    boldText(g, 12, 8, "TARGETS", themeColor(C_CYAN), 2, 1);
+    String count = String(active);
+    boldText(g, 228 - (int)count.length() * 12, 8, count, themeColor(C_WHITE), 2, 1);
+
+    if (active == 0) {
+      boldText(g, 12, 126, "No targets detected", themeColor(C_MUTED), 2, 1);
+    } else {
+      for (int row = 0; row < visibleRows && start + row < active; row++) {
+        const RadarTarget &t = sorted[start + row];
+        int y = 42 + row * 20;
+        char macText[18];
+        snprintf(macText, sizeof(macText), "%02X:%02X:%02X:%02X:%02X:%02X",
+                 t.mac[0], t.mac[1], t.mac[2], t.mac[3], t.mac[4], t.mac[5]);
+        String label = String(start + row + 1) + ". " + macText;
+        String right = "C" + String(t.channel) + " " + String(t.rssi) + "dBm";
+        uint16_t col = (start + row == pageSel) ? themeColor(C_CYAN) : themeColor(C_WHITE);
+        uint16_t rc = rssiColor(t.rssi);
+        if (start + row == pageSel) g->fillRoundRect(3, y - 2, 234, 17, 2, dimc(themeColor(C_CYAN), 35));
+        boldText(g, 12, y, label, col, 1, 0);
+        boldText(g, 228 - (int)right.length() * 6, y, right, themeColor(rc), 1, 0);
+      }
+    }
+    boldText(g, 12, 252, "HOLD/BACK", themeColor(C_MUTED), 1, 0);
+    boldText(g, 228 - 36, 252, "EXIT", themeColor(C_YELLOW), 1, 0);
+    flushCanvas();
+    return;
+  }
+
   const int cx = 120, cy = 142, R = 98;
   const uint16_t base = themeColor(C_GREEN);
   const uint16_t ring = dimc(base, 85);
@@ -1287,6 +1353,7 @@ void renderUI() {
   else if (channelAnalyzerActive()) renderChannelAnalyzer();
   else if (jamDetectActive())       renderJamDetect();
   else if (beaconSpamActive())      renderBeaconSpam();
+  else if (page == WEATHER_PAGE && wxState == 3) renderWeatherScreen();
   else if (qrActive()) renderQR();
   else if (page == GPS_PAGE && subView == 3) renderGPSLiveLocation();
   else if (page == NRF24_PAGE && subView == 2) renderNRFSpectrum();
@@ -1727,7 +1794,17 @@ void wifiClick() {
     else if (apStage == 1) kbPress();
     else apStatusClick();
   } else if (subView == 3) {
-    if (radarOn) radarClear();
+    if (radarOn) {
+      if (radarListMode) {
+        radarListMode = false;
+        pageSel = 0;
+        scrollPos = 0.0f;
+        scrollVel = 0.0f;
+        uiDirty = true;
+      } else {
+        radarClear();
+      }
+    }
   // ===== DEAUTH =====
   } else if (subView == 4) {
     if (deauthIsAttacking()) {
@@ -1815,6 +1892,18 @@ void wifiBack() {
 
 bool wifiLongClick() {
   if (kbWifi()) { wifiKbBack(); return true; }
+  if (subView == 3) {
+    if (radarOn) {
+      radarListMode = !radarListMode;
+      pageSel = 0;
+      scrollPos = 0.0f;
+      scrollVel = 0.0f;
+      lineCount = RADAR_MAX;
+      uiDirty = true;
+      return true;
+    }
+    return false;
+  }
   // ===== DEAUTH =====
   if (subView == 4) {
     if (deauthIsAttacking())      deauthStopAttack();
@@ -2938,8 +3027,28 @@ void startLoRa() {
   loraOK = LoRa.begin(LORA_FREQ);
   loraTried = true;
   if (loraOK) {
+    LoRa.setSpreadingFactor(11);
+    LoRa.setSignalBandwidth(250E3);
+    LoRa.setCodingRate4(5);
+    LoRa.setSyncWord(0x2B);
+    LoRa.setPreambleLength(16);
+    LoRa.setTxPower(10);
     LoRa.receive();
-    Serial.println("LoRa ready at 433 MHz");
+    uint8_t mac[6];
+    esp_efuse_mac_get_default(mac);
+    loraNodeId = ((uint32_t)mac[2] << 24) | ((uint32_t)mac[3] << 16) |
+                 ((uint32_t)mac[4] << 8) | (uint32_t)mac[5];
+    if (!loraNodeId) loraNodeId = 0x57A7C001UL;
+    loraPacketId = esp_random();
+    static const uint8_t meshtasticDefaultPsk[16] = {
+      0xd4, 0xf1, 0xbb, 0x3a, 0x20, 0x29, 0x07, 0x59,
+      0xf0, 0xbc, 0xff, 0xab, 0xcf, 0x4e, 0x69, 0x01
+    };
+    loraChannelHash = 0;
+    for (const char *p = "LongFast"; *p; p++) loraChannelHash ^= (uint8_t)*p;
+    for (uint8_t b : meshtasticDefaultPsk) loraChannelHash ^= b;
+    Serial.printf("LoRa Meshtastic LongFast ready at %.3f MHz, node !%08lx\n",
+                  (float)LORA_FREQ / 1E6, (unsigned long)loraNodeId);
   } else {
     Serial.println("LoRa init failed: check wiring and 3.3V supply");
   }
@@ -2997,12 +3106,16 @@ void startNRF24() {
   }
 
   Serial.println("[NRF24] begin() succeeded - radio ready");
+  nrf24.powerUp();
   nrf24.setAutoAck(false);
   nrf24.disableCRC();
   nrf24.setDataRate(RF24_1MBPS);
   nrf24.setPALevel(RF24_PA_MIN);
   nrf24.setChannel(76);
   nrf24.stopListening();
+  nrf24.flush_rx();
+  nrf24.flush_tx();
+  Serial.println("[NRF24] 1 Mbps, PA MIN, 2400-2483 MHz sweep configured");
 }
 
 static void nrfJamInit() {
@@ -3054,6 +3167,14 @@ void nrfSpectrumBegin() {
   nrfLastClassify = 0;
   nrf24Scanned = false;
   if (!nrf24Ready || !nrf24.isChipConnected()) startNRF24();   // retry if the radio was missing before
+  if (nrf24Ready) {
+    nrf24.powerUp();
+    nrf24.setAutoAck(false);
+    nrf24.disableCRC();
+    nrf24.setDataRate(RF24_1MBPS);
+    nrf24.setPALevel(RF24_PA_MIN);
+    nrf24.stopListening();
+  }
 
   nrfLastWifiScan = millis();                                  // Wi-Fi scan -> SSID labels for detected Wi-Fi signals
   startWiFiScan();
@@ -3401,6 +3522,8 @@ void buildNRF24Info() {
           C_MUTED, nrf24Ready ? C_GREEN : C_RED);
   if (!nrf24Ready) {
     addWrapped("Check 3.3V, GND, SPI, CE/CSN", C_YELLOW);
+    addKV("CE / CSN", String(NRF24_CE) + " / " + String(NRF24_CSN), C_CYAN);
+    addKV("SPI", "SCK13 MISO12 MOSI11", C_CYAN);
     return;
   }
 
@@ -3508,15 +3631,25 @@ void renderNRFSpectrum() {
   boldText(g, 10, 8, String("NRF24 ") + VIEW_NAMES[nrfView], themeColor(C_CYAN), 2, 1);
   if (nrfHold) boldText(g, 228 - 48, 8, "HOLD", themeColor(C_RED), 2, 1);
   else if (wifiStarted) boldText(g, 228 - 48, 8, "SCAN", themeColor(C_YELLOW), 2, 1);
+  else boldText(g, 228 - 48, 8, "LIVE", themeColor(C_GREEN), 2, 1);
 
   if (!nrf24Ready) {
     boldText(g, 10, 90, "RADIO NOT FOUND", themeColor(C_RED), 2, 1);
     boldText(g, 10, 116, "Check wiring and 3.3V", themeColor(C_MUTED), 1, 1);
+    boldText(g, 10, 132, "CE21  CSN47  SCK13", themeColor(C_MUTED), 1, 1);
+    boldText(g, 10, 148, "MISO12  MOSI11  GND", themeColor(C_MUTED), 1, 1);
     flushCanvas();
     return;
   }
   if (!nrf24Scanned) {
     boldText(g, 10, 90, "Scanning...", themeColor(C_YELLOW), 2, 1);
+    g->setTextSize(1);
+    g->setTextColor(themeColor(C_MUTED));
+    g->setCursor(10, 116);
+    g->print("Channel " + String(nrfScanCh) + "  " +
+             String(2400 + nrfScanCh) + " MHz");
+    g->setCursor(10, 132);
+    g->print("Pass " + String(nrfPass + 1) + "/" + String(NRF_SAMPLES));
     flushCanvas();
     return;
   }
@@ -3551,7 +3684,7 @@ void renderNRFSpectrum() {
   int bestWifi = 0;
   for (int n = 1; n <= 13; n++) {
     wl[n - 1] = nrfWifiLoad(n);
-    if (wl[n - 1] < wl[bestWifi]) bestWifi = n - 1;
+    if (wl[n - 1] > wl[bestWifi]) bestWifi = n - 1;
   }
 
   // info lines
@@ -3809,15 +3942,152 @@ void loraSavedStore() {
 }
 
 // ---------- send / receive ----------
+static void loraPutLe32(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)v;
+  p[1] = (uint8_t)(v >> 8);
+  p[2] = (uint8_t)(v >> 16);
+  p[3] = (uint8_t)(v >> 24);
+}
+
+static uint32_t loraGetLe32(const uint8_t *p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+         ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void loraAppendVarint(uint8_t *out, int &len, uint32_t v) {
+  while (v >= 0x80) {
+    out[len++] = (uint8_t)((v & 0x7F) | 0x80);
+    v >>= 7;
+  }
+  out[len++] = (uint8_t)v;
+}
+
+static int loraReadVarint(const uint8_t *p, int size, int &pos, uint32_t &v) {
+  v = 0;
+  int shift = 0;
+  while (pos < size && shift <= 28) {
+    uint8_t b = p[pos++];
+    v |= (uint32_t)(b & 0x7F) << shift;
+    if ((b & 0x80) == 0) return 1;
+    shift += 7;
+  }
+  return 0;
+}
+
+static bool loraMeshtasticCrypt(const uint8_t *input, int size, uint32_t packetId,
+                                uint32_t from, uint8_t *output) {
+  static const uint8_t meshtasticDefaultPsk[16] = {
+    0xd4, 0xf1, 0xbb, 0x3a, 0x20, 0x29, 0x07, 0x59,
+    0xf0, 0xbc, 0xff, 0xab, 0xcf, 0x4e, 0x69, 0x01
+  };
+  uint8_t nonce[16] = {};
+  loraPutLe32(nonce + 0, packetId);
+  nonce[4] = nonce[5] = nonce[6] = nonce[7] = 0;
+  loraPutLe32(nonce + 8, from);
+  nonce[12] = nonce[13] = nonce[14] = nonce[15] = 0;
+
+  mbedtls_aes_context aes;
+  mbedtls_aes_init(&aes);
+  int setOk = mbedtls_aes_setkey_enc(&aes, meshtasticDefaultPsk, 128);
+  if (setOk != 0) {
+    mbedtls_aes_free(&aes);
+    return false;
+  }
+  size_t ncOff = 0;
+  uint8_t stream[16] = {};
+  int cryptOk = mbedtls_aes_crypt_ctr(&aes, (size_t)size, &ncOff, nonce, stream,
+                                      input, output);
+  mbedtls_aes_free(&aes);
+  return cryptOk == 0;
+}
+
+static bool loraDecodeTextData(const uint8_t *payload, int size, String &text) {
+  int pos = 0;
+  uint32_t portnum = 0;
+  text = "";
+  while (pos < size) {
+    uint8_t key = payload[pos++];
+    uint32_t field = key >> 3;
+    uint32_t wire = key & 7;
+    if (field == 1 && wire == 0) {
+      uint32_t v = 0;
+      if (!loraReadVarint(payload, size, pos, v)) return false;
+      portnum = v;
+    } else if (field == 2 && wire == 2) {
+      uint32_t len = 0;
+      if (!loraReadVarint(payload, size, pos, len)) return false;
+      if (len > (uint32_t)(size - pos)) return false;
+      for (uint32_t i = 0; i < len; i++) {
+        char c = (char)payload[pos++];
+        if (c >= 32 && c <= 126) text += c;
+        else if (c == '\n') text += '\n';
+      }
+    } else {
+      if (wire == 0) {
+        uint32_t v = 0;
+        if (!loraReadVarint(payload, size, pos, v)) return false;
+      } else if (wire == 2) {
+        uint32_t len = 0;
+        if (!loraReadVarint(payload, size, pos, len)) return false;
+        pos += (int)len;
+        if (pos > size) return false;
+      } else if (wire == 1) {
+        pos += 8;
+        if (pos > size) return false;
+      } else if (wire == 5) {
+        pos += 4;
+        if (pos > size) return false;
+      } else {
+        return false;
+      }
+    }
+  }
+  return portnum == 1 && text.length() > 0;
+}
+
 bool loraSendText(String text) {
   text.trim();
   if (text.length() == 0) { chatStatus = "Empty"; chatStatusAt = millis(); return false; }
   if (text.length() > LORA_MAX_TEXT) text = text.substring(0, LORA_MAX_TEXT);
   if (!loraOK) startLoRa();
   if (!loraOK) { chatStatus = "Radio FAILED"; chatStatusAt = millis(); return false; }
+  if (!loraNodeId) {
+    uint8_t mac[6];
+    esp_efuse_mac_get_default(mac);
+    loraNodeId = ((uint32_t)mac[2] << 24) | ((uint32_t)mac[3] << 16) |
+                 ((uint32_t)mac[4] << 8) | (uint32_t)mac[5];
+  }
+
+  uint8_t data[216];
+  int dataLen = 0;
+  data[dataLen++] = 0x08;
+  data[dataLen++] = 0x01;
+  data[dataLen++] = 0x12;
+  loraAppendVarint(data, dataLen, (uint32_t)text.length());
+  for (unsigned int i = 0; i < text.length(); i++) data[dataLen++] = (uint8_t)text[i];
+
+  uint32_t packetId = loraPacketId++;
+  if (!loraPacketId) loraPacketId = 1;
+  uint8_t encrypted[216];
+  if (!loraMeshtasticCrypt(data, dataLen, packetId, loraNodeId, encrypted)) {
+    chatStatus = "Encrypt FAILED";
+    chatStatusAt = millis();
+    return false;
+  }
+
+  uint8_t frame[256];
+  loraPutLe32(frame + 0, 0xFFFFFFFFUL);
+  loraPutLe32(frame + 4, loraNodeId);
+  loraPutLe32(frame + 8, packetId);
+  frame[12] = 0x63;
+  frame[13] = loraChannelHash;
+  frame[14] = 0;
+  frame[15] = (uint8_t)loraNodeId;
+  memcpy(frame + 16, encrypted, dataLen);
+
   LoRa.beginPacket();
-  LoRa.print(text);
-  LoRa.endPacket();
+  LoRa.write(frame, 16 + dataLen);
+  LoRa.endPacket(true);
   LoRa.receive();
   loraTx++;
   ledFlash(0, 120, 255, 200);
@@ -3854,8 +4124,61 @@ void pollLoRa() {
 
   int n = LoRa.parsePacket();
   if (n <= 0) return;
-  String msg = "";
-  while (LoRa.available()) msg += (char)LoRa.read();
+  if (n < 17) {
+    while (LoRa.available()) LoRa.read();
+    return;
+  }
+
+  uint8_t frame[256];
+  int frameLen = 0;
+  while (LoRa.available() && frameLen < (int)sizeof(frame)) frame[frameLen++] = (uint8_t)LoRa.read();
+  if (frameLen < 17) return;
+
+  uint32_t to = loraGetLe32(frame + 0);
+  uint32_t from = loraGetLe32(frame + 4);
+  uint32_t packetId = loraGetLe32(frame + 8);
+  uint8_t channel = frame[13];
+  if (channel != loraChannelHash) return;
+
+  static uint32_t seenFrom[16];
+  static uint32_t seenId[16];
+  static uint8_t seenCount = 0;
+  for (int i = 0; i < (int)seenCount; i++) {
+    if (seenFrom[i] == from && seenId[i] == packetId) return;
+  }
+  if (seenCount < 16) {
+    seenFrom[seenCount] = from;
+    seenId[seenCount] = packetId;
+    seenCount++;
+  } else {
+    for (int i = 0; i < 15; i++) {
+      seenFrom[i] = seenFrom[i + 1];
+      seenId[i] = seenId[i + 1];
+    }
+    seenFrom[15] = from;
+    seenId[15] = packetId;
+  }
+
+  if (to == 0xFFFFFFFFUL && from != loraNodeId) {
+    uint8_t hopLimit = frame[12] & 0x07;
+    if (hopLimit > 1) {
+      frame[12] = (frame[12] & ~0x07) | (uint8_t)(hopLimit - 1);
+      frame[15] = (uint8_t)loraNodeId;
+      LoRa.beginPacket();
+      LoRa.write(frame, frameLen);
+      LoRa.endPacket(true);
+      LoRa.receive();
+      loraTx++;
+    }
+  }
+
+  int payloadLen = frameLen - 16;
+  uint8_t decrypted[256];
+  if (!loraMeshtasticCrypt(frame + 16, payloadLen, packetId, from, decrypted)) return;
+  String text;
+  if (!loraDecodeTextData(decrypted, payloadLen, text)) return;
+
+  String msg = text;
   loraMessage = msg;
   loraPackets++;
   loraRSSI = LoRa.packetRssi();
@@ -4082,7 +4405,11 @@ String ageStr(unsigned long ms) {
 
 void buildLoRaStatus() {
   addLine("Radio", loraOK ? "READY" : "FAILED", C_MUTED, loraOK ? C_GREEN : C_RED);
-  addLine("Freq", String((int)(LORA_FREQ / 1E6)) + " MHz", C_MUTED, C_WHITE);
+  addLine("Protocol", "MESHTASTIC", C_MUTED, C_CYAN);
+  addLine("Region", "EU_433", C_MUTED, C_WHITE);
+  addLine("Preset", "LongFast", C_MUTED, C_WHITE);
+  addLine("Freq", String((float)LORA_FREQ / 1E6, 3) + " MHz", C_MUTED, C_WHITE);
+  addLine("Node", String("!") + String(loraNodeId, HEX), C_MUTED, C_CYAN);
   addLine("Received", String(loraPackets), C_MUTED, C_WHITE);
   addLine("Sent", String(loraTx), C_MUTED, C_WHITE);
   addLine("RSSI", String(loraRSSI) + " dBm", C_MUTED, C_WHITE);
@@ -5103,6 +5430,157 @@ void buildWeather() {
   finishLines();
 }
 
+static uint16_t wxBlend(uint16_t a, uint16_t b, uint8_t amount) {
+  uint8_t ar = (uint8_t)(((a >> 11) & 0x1F) * 255 / 31);
+  uint8_t ag = (uint8_t)(((a >> 5) & 0x3F) * 255 / 63);
+  uint8_t ab = (uint8_t)((a & 0x1F) * 255 / 31);
+  uint8_t br = (uint8_t)(((b >> 11) & 0x1F) * 255 / 31);
+  uint8_t bg = (uint8_t)(((b >> 5) & 0x3F) * 255 / 63);
+  uint8_t bb = (uint8_t)((b & 0x1F) * 255 / 31);
+  uint8_t r = (uint8_t)(ar + ((int)br - ar) * amount / 255);
+  uint8_t g = (uint8_t)(ag + ((int)bg - ag) * amount / 255);
+  uint8_t bl = (uint8_t)(ab + ((int)bb - ab) * amount / 255);
+  return rgb565(r, g, bl);
+}
+
+static void wxDrawCloud(Adafruit_GFX *g, int x, int y, int scale, uint16_t color) {
+  g->fillCircle(x, y, 12 * scale, color);
+  g->fillCircle(x + 13 * scale, y - 7 * scale, 16 * scale, color);
+  g->fillCircle(x + 30 * scale, y, 12 * scale, color);
+  g->fillRoundRect(x - 11 * scale, y, 53 * scale, 13 * scale, 6 * scale, color);
+}
+
+void renderWeatherScreen() {
+  Adafruit_GFX *g = canvasReady ? (Adafruit_GFX *)canvas : (Adafruit_GFX *)&lcd;
+  unsigned long now = millis();
+  int hour = 12, minute = 0, year, month, day, second, weekday;
+  bool haveTime = getLocalDateTime(year, month, day, hour, minute, second, weekday);
+  bool daytime = !haveTime || (hour >= 6 && hour < 19);
+  bool rain = (wxCode >= 51 && wxCode <= 67) || (wxCode >= 80 && wxCode <= 82);
+  bool snow = wxCode >= 71 && wxCode <= 77;
+  bool storm = wxCode >= 95;
+  bool fog = wxCode == 45 || wxCode == 48;
+  bool cloudy = wxCode == 2 || wxCode == 3 || fog;
+
+  uint16_t skyTop, skyBottom;
+  if (storm) {
+    skyTop = rgb565(28, 38, 63); skyBottom = rgb565(73, 82, 105);
+  } else if (rain || fog) {
+    skyTop = rgb565(47, 76, 105); skyBottom = rgb565(112, 139, 158);
+  } else if (snow) {
+    skyTop = rgb565(91, 135, 174); skyBottom = rgb565(191, 220, 232);
+  } else if (cloudy) {
+    skyTop = daytime ? rgb565(75, 125, 163) : rgb565(25, 45, 80);
+    skyBottom = daytime ? rgb565(160, 190, 202) : rgb565(69, 84, 116);
+  } else {
+    skyTop = daytime ? rgb565(30, 115, 190) : rgb565(12, 27, 68);
+    skyBottom = daytime ? rgb565(111, 190, 222) : rgb565(50, 67, 117);
+  }
+
+  g->fillScreen(bgColor());
+  for (int band = 0; band < 10; band++) {
+    uint8_t blend = (uint8_t)(band * 255 / 9);
+    g->fillRect(0, band * 28, 240, 28, wxBlend(skyTop, skyBottom, blend));
+  }
+
+  if (daytime && !rain && !storm && !fog) {
+    int sunX = 184 + (int)lroundf(sinf((float)now / 1700.0f) * 5.0f);
+    int sunY = 71 + (int)lroundf(cosf((float)now / 2100.0f) * 3.0f);
+    uint16_t glow = rgb565(255, 202, 92);
+    for (int i = 0; i < 8; i++) {
+      float angle = (float)i * 0.785398f + (float)now / 5000.0f;
+      int x0 = sunX + (int)lroundf(cosf(angle) * 23.0f);
+      int y0 = sunY + (int)lroundf(sinf(angle) * 23.0f);
+      int x1 = sunX + (int)lroundf(cosf(angle) * 31.0f);
+      int y1 = sunY + (int)lroundf(sinf(angle) * 31.0f);
+      g->drawLine(x0, y0, x1, y1, glow);
+    }
+    g->fillCircle(sunX, sunY, 17, glow);
+  }
+
+  int drift = (int)((now / (rain ? 100UL : 250UL)) % 280UL);
+  int cloudX1 = (int)((now / 95UL) % 310UL) - 48;
+  int cloudX2 = (int)((now / 135UL + 142UL) % 330UL) - 60;
+  if (cloudy || rain || snow || storm) {
+    uint16_t cloudColor = storm ? rgb565(83, 91, 111) :
+                          (daytime ? rgb565(221, 231, 234) : rgb565(108, 126, 158));
+    wxDrawCloud(g, cloudX1, 84, 1, cloudColor);
+    wxDrawCloud(g, cloudX2, 119, 1, dimc(cloudColor, 210));
+  } else if (wxCode == 1) {
+    wxDrawCloud(g, cloudX1, 107, 1, daytime ? rgb565(220, 232, 236) : rgb565(106, 124, 157));
+  }
+
+  if (rain) {
+    uint16_t drop = rgb565(178, 222, 255);
+    for (int i = 0; i < 20; i++) {
+      int x = (i * 47 + drift * (1 + (int)wxWind / 20)) % 260 - 10;
+      int y = (i * 67 + drift * 2) % 190 + 44;
+      g->drawLine(x, y, x - 3, y + 9, drop);
+    }
+  } else if (snow) {
+    uint16_t flake = rgb565(246, 251, 255);
+    int sway = (int)lroundf(sinf((float)now / 700.0f) * 5.0f);
+    for (int i = 0; i < 16; i++) {
+      int x = (i * 53 + sway + (int)(now / 850UL) * (i % 3 + 1)) % 244;
+      int y = (i * 41 + (int)(now / 150UL) * (i % 4 + 1)) % 195 + 40;
+      g->fillCircle(x, y, (i % 3 == 0) ? 2 : 1, flake);
+    }
+  } else if (fog) {
+    int offset = (int)((now / 18UL) % 270UL);
+    uint16_t mist = dimc(rgb565(223, 236, 240), 95);
+    for (int i = 0; i < 5; i++) {
+      int x = (i * 67 + offset) % 300 - 50;
+      g->fillRoundRect(x, 82 + i * 18, 78, 4, 2, mist);
+    }
+  }
+
+  if (storm && now % 8500UL < 120UL) {
+    g->fillRect(0, 0, 240, 178, rgb565(134, 153, 180));
+    g->fillTriangle(167, 107, 184, 107, 163, 145, rgb565(255, 234, 130));
+    g->fillTriangle(163, 138, 179, 129, 165, 159, rgb565(255, 234, 130));
+  }
+
+  g->fillRoundRect(7, 9, 226, 37, 8, dimc(rgb565(13, 30, 54), 175));
+  boldText(g, 16, 16, "WEATHER", themeColor(C_WHITE), 2, 1);
+  String condition = wxText(wxCode);
+  if (condition.length() > 19) condition = condition.substring(0, 19);
+  g->setTextSize(1);
+  g->setTextColor(themeColor(C_WHITE));
+  g->setCursor(15, 58);
+  g->print(condition);
+
+  String temp = String(wxTemp, 1) + " C";
+  int tempX = (240 - (int)temp.length() * 18) / 2;
+  g->fillRoundRect(32, 132, 176, 40, 9, dimc(rgb565(13, 30, 54), 180));
+  boldText(g, tempX, 137, temp, themeColor(C_WHITE), 3, 1);
+
+  g->setTextSize(1);
+  g->setTextColor(themeColor(C_WHITE));
+  g->setCursor(15, 177);
+  g->print("Feels " + String(wxFeels, 1) + " C");
+
+  uint16_t card = dimc(rgb565(12, 29, 49), 190);
+  g->fillRoundRect(8, 194, 108, 49, 7, card);
+  g->fillRoundRect(124, 194, 108, 49, 7, card);
+  g->setTextColor(themeColor(C_MUTED));
+  g->setCursor(18, 197); g->print("HUMIDITY");
+  g->setTextColor(themeColor(C_WHITE));
+  g->setCursor(18, 215); g->print(String((int)wxHum) + "%");
+  g->setTextColor(themeColor(C_MUTED));
+  g->setCursor(134, 197); g->print("WIND");
+  g->setTextColor(themeColor(C_WHITE));
+  g->setCursor(134, 215); g->print(String(wxWind, 1) + " km/h");
+
+  g->setTextColor(themeColor(C_WHITE));
+  g->setCursor(10, 254);
+  g->print(wxFromGPS ? "GPS location" : "Default location");
+  unsigned long mins = (millis() - wxLastOk) / 60000UL;
+  String updated = mins == 0 ? "Updated now" : String(mins) + "m ago";
+  g->setCursor(230 - (int)updated.length() * 6, 254);
+  g->print(updated);
+  flushCanvas();
+}
+
 void fetchWeather() {
   lastWeatherFetch = millis();
   if (gps.location.isValid()) {
@@ -6051,7 +6529,9 @@ void loop() {
   jamDetectPoll();
   beaconSpamPoll();
 
-  if (page != MENU && millis() - lastDraw >= (page == CLOCK_PAGE ? (uint32_t)250 : PAGE_REFRESH_MS)) {
+  uint32_t pageRefresh = page == CLOCK_PAGE || (page == WEATHER_PAGE && wxState == 3)
+                           ? 250U : PAGE_REFRESH_MS;
+  if (page != MENU && millis() - lastDraw >= pageRefresh) {
     lastDraw = millis();
     switch (page) {
       case WIFI_PAGE: buildWifi(); break;

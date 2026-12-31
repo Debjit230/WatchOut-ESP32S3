@@ -35,7 +35,7 @@
 #include "channel_analyzer.h"
 #include "jam_detect.h"
 #include "beacon_spam.h"
-#include "nrf_jammer.h"   
+#include "nrf_jammer.h"
 
 // ==========================
 
@@ -1726,6 +1726,7 @@ void buildDeauth() {
 }
 // ==================================
 
+
 void buildWifi() {
   if (kbWifi()) { uiDirty = true; return; }
   if (subView == 1) { if (wifiDetailView) buildWifiDetail(); else buildWifiList(); return; }
@@ -1956,7 +1957,8 @@ void wifiBack() {
   if (subView == 6) snifferStop();
   if (subView == 7) channelAnalyzerStop();
   if (subView == 8) jamDetectStop();
-  if (subView == 9) beaconSpamStop();  if (subView == 1 && wifiDetailView) {
+  if (subView == 9) beaconSpamStop();
+  if (subView == 1 && wifiDetailView) {
     wifiDetailView = false; pageSel = wifiSelectedIndex;
     scrollPos = (float)pageSel; scrollVel = 0.0f; buildWifi(); return;
   }
